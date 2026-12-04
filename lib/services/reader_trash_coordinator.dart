@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import '../webdav/services/webdav_sync_service.dart';
 import 'bookmark_service.dart';
 import 'bookshelf_service.dart';
 import 'reader_trash_service.dart';
@@ -12,5 +15,12 @@ class ReaderTrashCoordinator {
     }
     // If this fails, the copied record remains and a retry is idempotent.
     await ReaderTrashService().discard(valid.id);
+    if (WebDavSyncService().config.canSync) {
+      unawaited(
+        WebDavSyncService()
+            .triggerLightweightProgressSync(force: true)
+            .catchError((_) => null),
+      );
+    }
   }
 }

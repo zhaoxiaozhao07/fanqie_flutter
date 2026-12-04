@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/book.dart';
 import '../models/reading_history.dart';
+import '../webdav/services/webdav_tombstone_store.dart';
 import 'reader_system_service.dart';
 
 /// 阅读历史服务 - 记录所有打开浏览/阅读过的书籍
@@ -91,6 +92,7 @@ class ReadingHistoryService {
       _historyList.removeRange(_maxHistoryCount, _historyList.length);
     }
 
+    await WebDavTombstoneStore.clearReadingHistoryRemoved(book.bookId);
     await _save();
     unawaited(
       ReaderSystemService.updateHomeWidget(
@@ -113,6 +115,7 @@ class ReadingHistoryService {
     await initialize();
     final idSet = bookIds.toSet();
     _historyList.removeWhere((h) => idSet.contains(h.bookId));
+    await WebDavTombstoneStore.recordReadingHistoryRemoved(idSet);
     await _save();
     _syncTopHistoryToWidget();
   }
@@ -120,7 +123,11 @@ class ReadingHistoryService {
   /// 清空阅读历史
   Future<void> clearAll() async {
     await initialize();
+    final clearedIds = _historyList.map((h) => h.bookId).toList();
     _historyList.clear();
+    if (clearedIds.isNotEmpty) {
+      await WebDavTombstoneStore.recordReadingHistoryRemoved(clearedIds);
+    }
     await _save();
     _syncTopHistoryToWidget();
   }

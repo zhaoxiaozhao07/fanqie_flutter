@@ -340,6 +340,7 @@ class WebDavSyncIndex {
   final String immersiveProfilesHash;
   final DateTime? immersiveProfilesUpdatedAt;
   final Map<String, WebDavOfflineBookMeta> offlineBooks;
+  final Map<String, DateTime> deletedOfflineBooks;
 
   const WebDavSyncIndex({
     this.version = 1,
@@ -352,6 +353,7 @@ class WebDavSyncIndex {
     this.immersiveProfilesHash = '',
     this.immersiveProfilesUpdatedAt,
     this.offlineBooks = const {},
+    this.deletedOfflineBooks = const {},
   });
 
   WebDavSyncIndex copyWith({
@@ -364,6 +366,7 @@ class WebDavSyncIndex {
     String? immersiveProfilesHash,
     DateTime? immersiveProfilesUpdatedAt,
     Map<String, WebDavOfflineBookMeta>? offlineBooks,
+    Map<String, DateTime>? deletedOfflineBooks,
   }) {
     return WebDavSyncIndex(
       version: version,
@@ -378,6 +381,7 @@ class WebDavSyncIndex {
       immersiveProfilesUpdatedAt:
           immersiveProfilesUpdatedAt ?? this.immersiveProfilesUpdatedAt,
       offlineBooks: offlineBooks ?? this.offlineBooks,
+      deletedOfflineBooks: deletedOfflineBooks ?? this.deletedOfflineBooks,
     );
   }
 
@@ -395,6 +399,11 @@ class WebDavSyncIndex {
     'offline_books': {
       for (final e in offlineBooks.entries) e.key: e.value.toJson(),
     },
+    if (deletedOfflineBooks.isNotEmpty)
+      'deleted_offline_books': {
+        for (final e in deletedOfflineBooks.entries)
+          e.key: e.value.toUtc().toIso8601String(),
+      },
   };
 
   factory WebDavSyncIndex.fromJson(Map<String, dynamic> json) {
@@ -409,6 +418,18 @@ class WebDavSyncIndex {
           if (meta.bookId.isNotEmpty) {
             books[meta.bookId] = meta;
           }
+        }
+      }
+    }
+    final rawDeleted = json['deleted_offline_books'];
+    final deleted = <String, DateTime>{};
+    if (rawDeleted is Map) {
+      for (final entry in rawDeleted.entries) {
+        final id = entry.key.toString().trim();
+        if (id.isEmpty) continue;
+        final dt = DateTime.tryParse(entry.value?.toString() ?? '');
+        if (dt != null) {
+          deleted[id] = dt.toUtc();
         }
       }
     }
@@ -431,6 +452,7 @@ class WebDavSyncIndex {
           ? null
           : DateTime.tryParse(json['immersive_profiles_updated_at'].toString()),
       offlineBooks: books,
+      deletedOfflineBooks: deleted,
     );
   }
 }

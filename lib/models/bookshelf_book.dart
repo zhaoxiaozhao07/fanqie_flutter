@@ -20,6 +20,7 @@ class BookshelfBook {
   final DateTime? lastCheckedTime;
   final bool isPinned;
   final DateTime? pinnedTime;
+  final DateTime? updatedAt;
 
   BookshelfBook({
     required this.bookId,
@@ -40,6 +41,7 @@ class BookshelfBook {
     this.lastCheckedTime,
     this.isPinned = false,
     this.pinnedTime,
+    this.updatedAt,
   }) : addedTime = addedTime ?? DateTime.now();
 
   factory BookshelfBook.fromBook(
@@ -48,7 +50,10 @@ class BookshelfBook {
     String? chapterTitle,
     DateTime? readTime,
     int totalChapters = 0,
+    DateTime? addedTime,
+    DateTime? updatedAt,
   }) {
+    final now = addedTime ?? DateTime.now();
     return BookshelfBook(
       bookId: book.bookId,
       bookName: book.bookName,
@@ -61,9 +66,10 @@ class BookshelfBook {
       lastReadChapterIndex: chapterIndex,
       lastReadChapterTitle: chapterTitle,
       lastReadTime: readTime,
-      addedTime: DateTime.now(),
+      addedTime: now,
       totalChapters: totalChapters,
       hasUpdate: false,
+      updatedAt: updatedAt,
     );
   }
 
@@ -91,6 +97,7 @@ class BookshelfBook {
     bool? isPinned,
     DateTime? pinnedTime,
     bool clearPinnedTime = false,
+    DateTime? updatedAt,
   }) {
     return BookshelfBook(
       bookId: bookId,
@@ -111,6 +118,7 @@ class BookshelfBook {
       lastCheckedTime: lastCheckedTime ?? this.lastCheckedTime,
       isPinned: isPinned ?? this.isPinned,
       pinnedTime: clearPinnedTime ? null : (pinnedTime ?? this.pinnedTime),
+      updatedAt: updatedAt ?? this.updatedAt,
     );
   }
 
@@ -134,6 +142,7 @@ class BookshelfBook {
       lastCheckedTime: lastCheckedTime,
       isPinned: isPinned,
       pinnedTime: pinnedTime,
+      updatedAt: updatedAt,
     );
   }
 
@@ -157,6 +166,7 @@ class BookshelfBook {
       'last_checked_time': lastCheckedTime?.toIso8601String(),
       'is_pinned': isPinned,
       if (pinnedTime != null) 'pinned_time': pinnedTime!.toIso8601String(),
+      if (updatedAt != null) 'updated_at': updatedAt!.toUtc().toIso8601String(),
     };
   }
 
@@ -193,6 +203,9 @@ class BookshelfBook {
       isPinned: json['is_pinned'] == true,
       pinnedTime: json['pinned_time'] != null
           ? DateTime.tryParse(json['pinned_time'].toString())
+          : null,
+      updatedAt: json['updated_at'] != null
+          ? DateTime.tryParse(json['updated_at'].toString())
           : null,
     );
   }

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../app_theme.dart';
+import '../../services/bookshelf_service.dart';
 import '../../services/reader_platform.dart';
 import '../../widgets/reader_modal.dart';
 import '../models/webdav_config.dart';
@@ -69,9 +70,14 @@ Future<void> showWebDavSyncSheet(
     shape: const RoundedRectangleBorder(
       borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
     ),
-    builder: (ctx) => FractionallySizedBox(
-      heightFactor: 0.9,
-      child: WebDavSyncSheet(service: service),
+    builder: (ctx) => AnimatedPadding(
+      duration: const Duration(milliseconds: 160),
+      curve: Curves.easeOut,
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(ctx).bottom),
+      child: FractionallySizedBox(
+        heightFactor: 0.9,
+        child: WebDavSyncSheet(service: service),
+      ),
     ),
   );
 }
@@ -84,6 +90,18 @@ class WebDavSyncSheet extends StatefulWidget {
 
   @override
   State<WebDavSyncSheet> createState() => _WebDavSyncSheetState();
+}
+
+class _DeleteOptions {
+  final bool deleteLocal;
+  final bool deleteRemote;
+  final bool removeFromShelf;
+
+  const _DeleteOptions({
+    required this.deleteLocal,
+    required this.deleteRemote,
+    required this.removeFromShelf,
+  });
 }
 
 class _WebDavSyncSheetState extends State<WebDavSyncSheet>
@@ -114,6 +132,9 @@ class _WebDavSyncSheetState extends State<WebDavSyncSheet>
   bool _noticeIsError = false;
   List<WebDavOfflineBookItem> _offlineBooks = const [];
 
+  bool _isBookSelectionMode = false;
+  final Set<String> _selectedBookIds = {};
+
   @override
   void initState() {
     super.initState();
@@ -121,6 +142,11 @@ class _WebDavSyncSheetState extends State<WebDavSyncSheet>
     _tabs.addListener(() {
       if (_tabs.index == 1 && !_tabs.indexIsChanging) {
         unawaited(_refreshOfflineBooks());
+      } else if (_tabs.index == 0 && _isBookSelectionMode) {
+        setState(() {
+          _isBookSelectionMode = false;
+          _selectedBookIds.clear();
+        });
       }
     });
     _service.addListener(_onServiceChanged);
@@ -215,7 +241,6 @@ class _WebDavSyncSheetState extends State<WebDavSyncSheet>
     try {
       final result = await _service.testConnection(draft);
       if (result.success) {
-        // 测试通过后顺便规范化输入框中的地址
         _urlCtrl.text = draft.normalizedServerUrl;
         _setNotice(result.message, isError: false);
       } else {
@@ -227,7 +252,6 @@ class _WebDavSyncSheetState extends State<WebDavSyncSheet>
   }
 
   Future<void> _triggerSync(WebDavSyncMode mode) async {
-    // 若用户刚填写完账号直接点同步，先自动保存并开启启用开关
     if (!_enabled && _buildDraftConfig().hasCredentials) {
       setState(() => _enabled = true);
     }
@@ -298,7 +322,14 @@ class _WebDavSyncSheetState extends State<WebDavSyncSheet>
     try {
       final list = await _service.listOfflineBooksStatus();
       if (mounted) {
-        setState(() => _offlineBooks = list);
+        final validIds = list.map((e) => e.bookId).toSet();
+        setState(() {
+          _offlineBooks = list;
+          _selectedBookIds.removeWhere((id) => !validIds.contains(id));
+          if (_offlineBooks.isEmpty) {
+            _isBookSelectionMode = false;
+          }
+        });
       }
     } catch (e) {
       _setNotice('读取离线书籍云端状态失败：$e', isError: true);
@@ -345,80 +376,275 @@ class _WebDavSyncSheetState extends State<WebDavSyncSheet>
     }
   }
 
-  Future<void> _deleteSingleBook(WebDavOfflineBookItem item) async {
-    final hasLocal = item.localMeta != null;
-    final hasRemote = item.remoteMeta != null;
-    if (!hasLocal && !hasRemote) return;
+  Future<void> _deleteSingleBook(WebDavOfflineBookItem item) {
+    return _confirmAndDeleteBooks([item]);
+  }
 
-    final action = await showDialog<String>(
+  Future<void> _deleteSelectedBooks() {
+    final targets = _offlineBooks
+        .where((e) => _selectedBookIds.contains(e.bookId))
+        .toList();
+    if (targets.isEmpty) return Future.value();
+    return _confirmAndDeleteBooks(targets);
+  }
+
+  Future<void> _confirmAndDeleteBooks(
+    List<WebDavOfflineBookItem> targets,
+  ) async {
+    if (targets.isEmpty) return;
+    final hasAnyLocal = targets.any((e) => e.localMeta != null);
+    final hasAnyRemote = targets.any((e) => e.remoteMeta != null);
+    if (!hasAnyLocal && !hasAnyRemote) return;
+
+    final isSingle = targets.length == 1;
+    final allLocalImport = targets.every((e) => e.bookId.startsWith('local_'));
+
+    var deleteLocal = hasAnyLocal;
+    var deleteRemote = hasAnyRemote;
+    var removeFromShelf = allLocalImport && deleteLocal && !hasAnyRemote;
+
+    final options = await showDialog<_DeleteOptions>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('删除离线书籍《${item.bookName}》'),
-        content: Text(
-          hasLocal && hasRemote
-              ? '请选择要删除的离线副本。删除本地离线缓存不会影响书架与阅读进度。'
-              : hasRemote
-              ? '确定从 WebDAV 云端彻底删除《${item.bookName}》的离线备份吗？'
-              : '确定删除本地离线缓存《${item.bookName}》吗？',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          if (hasRemote)
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, 'remote'),
-              child: Text(
-                hasLocal ? '仅删云端' : '删除云端',
-                style: const TextStyle(color: Colors.red),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final canConfirm = deleteLocal || deleteRemote || removeFromShelf;
+          return AlertDialog(
+            title: Text(
+              isSingle
+                  ? '删除《${targets.first.bookName}》'
+                  : '批量删除 ${targets.length} 本离线书籍',
+            ),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  hasAnyLocal && hasAnyRemote
+                      ? '请勾选需要清理的副本范围。取消勾选某一项可仅删本地或仅删云端。'
+                      : hasAnyRemote
+                      ? '确定从 WebDAV 云端彻底删除所选离线备份吗？'
+                      : '确定删除所选书籍的本地离线缓存吗？',
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: AppTheme.textSecondaryOf(ctx),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                if (hasAnyLocal)
+                  CheckboxListTile(
+                    key: const ValueKey('webdav-del-opt-local'),
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    visualDensity: VisualDensity.compact,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    value: deleteLocal,
+                    onChanged: (v) => setDialogState(() {
+                      deleteLocal = v ?? false;
+                    }),
+                    title: const Text(
+                      '删除本地离线文件与下载记录',
+                      style: TextStyle(fontSize: 13.5),
+                    ),
+                  ),
+                if (hasAnyRemote)
+                  CheckboxListTile(
+                    key: const ValueKey('webdav-del-opt-remote'),
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    visualDensity: VisualDensity.compact,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    value: deleteRemote,
+                    onChanged: (v) => setDialogState(() {
+                      deleteRemote = v ?? false;
+                    }),
+                    title: const Text(
+                      '删除 WebDAV 云端离线备份',
+                      style: TextStyle(fontSize: 13.5),
+                    ),
+                  ),
+                CheckboxListTile(
+                  key: const ValueKey('webdav-del-opt-shelf'),
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  visualDensity: VisualDensity.compact,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  value: removeFromShelf,
+                  onChanged: (v) => setDialogState(() {
+                    removeFromShelf = v ?? false;
+                  }),
+                  title: const Text(
+                    '同时从本地与云端书架移出',
+                    style: TextStyle(fontSize: 13.5),
+                  ),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('取消'),
               ),
-            ),
-          if (hasLocal && !hasRemote)
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, 'local'),
-              child: const Text('删除本地', style: TextStyle(color: Colors.red)),
-            ),
-          if (hasLocal && hasRemote)
-            FilledButton(
-              style: FilledButton.styleFrom(backgroundColor: Colors.red),
-              onPressed: () => Navigator.pop(ctx, 'both'),
-              child: const Text('删除本地与云端'),
-            ),
-        ],
+              FilledButton(
+                key: const ValueKey('webdav-del-confirm-btn'),
+                style: FilledButton.styleFrom(backgroundColor: Colors.red),
+                onPressed: !canConfirm
+                    ? null
+                    : () => Navigator.pop(
+                        ctx,
+                        _DeleteOptions(
+                          deleteLocal: deleteLocal,
+                          deleteRemote: deleteRemote,
+                          removeFromShelf: removeFromShelf,
+                        ),
+                      ),
+                child: const Text('确认删除'),
+              ),
+            ],
+          );
+        },
       ),
     );
-    if (action == null || !mounted) return;
+    if (options == null || !mounted) return;
 
-    if (action == 'remote' || action == 'both') {
+    final needRemoteNetwork =
+        options.deleteRemote ||
+        (options.removeFromShelf && _buildDraftConfig().hasCredentials);
+    if (needRemoteNetwork) {
       final saved = await _saveDraft(silent: true);
       if (!saved || !mounted) return;
     }
 
     setState(() {
-      _activeBookId = item.bookId;
-      _notice = '正在删除离线书籍《${item.bookName}》...';
+      _busyBooks = true;
+      _activeBookId = isSingle ? targets.first.bookId : null;
+      _notice = isSingle
+          ? '正在删除《${targets.first.bookName}》...'
+          : '正在批量删除 ${targets.length} 本书籍...';
       _noticeIsError = false;
     });
+
     try {
-      if (action == 'remote' || action == 'both') {
-        await _service.deleteRemoteOfflineBook(item.bookId);
+      final allIds = targets.map((e) => e.bookId).toList();
+      final remoteIds = targets
+          .where((e) => e.remoteMeta != null)
+          .map((e) => e.bookId)
+          .toList();
+      final localIds = targets
+          .where((e) => e.localMeta != null)
+          .map((e) => e.bookId)
+          .toList();
+
+      if (options.removeFromShelf) {
+        final shelf = BookshelfService();
+        await shelf.initialize();
+        await shelf.removeMultiple(allIds);
       }
-      if (action == 'local' || action == 'both') {
-        await _service.deleteLocalOfflineBook(item.bookId);
+
+      if (options.deleteRemote && remoteIds.isNotEmpty) {
+        await _service.deleteRemoteBooks(
+          remoteIds,
+          deleteRemoteArchives: true,
+          removeFromCloudShelf: false,
+        );
       }
-      final doneMsg = switch (action) {
-        'remote' => '已从云端删除离线书籍《${item.bookName}》',
-        'local' => '已删除本地离线缓存《${item.bookName}》',
-        _ => '已删除本地与云端离线书籍《${item.bookName}》',
-      };
+      if (options.removeFromShelf && _service.config.hasCredentials) {
+        await _service.deleteRemoteBooks(
+          allIds,
+          deleteRemoteArchives: false,
+          removeFromCloudShelf: true,
+        );
+      }
+
+      if (options.deleteLocal && localIds.isNotEmpty) {
+        for (final id in localIds) {
+          await _service.deleteLocalOfflineBook(id);
+        }
+      }
+
+      if (mounted) {
+        setState(() {
+          _selectedBookIds.removeAll(allIds);
+          if (_selectedBookIds.isEmpty) {
+            _isBookSelectionMode = false;
+          }
+        });
+      }
+
+      final targetLabel = isSingle
+          ? '《${targets.first.bookName}》'
+          : '${targets.length} 本离线书籍';
+      final doneMsg = options.deleteRemote && options.deleteLocal
+          ? '已删除本地与云端 $targetLabel'
+          : options.deleteRemote
+          ? '已从云端删除 $targetLabel'
+          : options.deleteLocal
+          ? '已删除本地离线缓存 $targetLabel'
+          : '已从书架移出 $targetLabel';
       _setNotice(doneMsg);
       await _refreshOfflineBooks();
     } catch (e) {
-      _setNotice('删除《${item.bookName}》失败：$e', isError: true);
+      _setNotice('删除失败：$e', isError: true);
     } finally {
-      if (mounted) setState(() => _activeBookId = null);
+      if (mounted) {
+        setState(() {
+          _activeBookId = null;
+          _busyBooks = false;
+        });
+      }
     }
+  }
+
+  void _toggleBookSelection(String bookId) {
+    setState(() {
+      if (_selectedBookIds.contains(bookId)) {
+        _selectedBookIds.remove(bookId);
+        if (_selectedBookIds.isEmpty) {
+          _isBookSelectionMode = false;
+        }
+      } else {
+        _selectedBookIds.add(bookId);
+      }
+    });
+  }
+
+  void _toggleSelectAllBooks() {
+    setState(() {
+      if (_selectedBookIds.length == _offlineBooks.length) {
+        _selectedBookIds.clear();
+      } else {
+        _selectedBookIds
+          ..clear()
+          ..addAll(_offlineBooks.map((e) => e.bookId));
+      }
+    });
+  }
+
+  InputDecoration _credentialDecoration({
+    required String labelText,
+    String? hintText,
+    Widget? suffixIcon,
+  }) {
+    final radius = BorderRadius.circular(12);
+    final borderColor = AppTheme.dividerOf(context);
+    return InputDecoration(
+      labelText: labelText,
+      hintText: hintText,
+      isDense: true,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      border: OutlineInputBorder(
+        borderRadius: radius,
+        borderSide: BorderSide(color: borderColor),
+      ),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: radius,
+        borderSide: BorderSide(color: borderColor),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: radius,
+        borderSide: const BorderSide(color: AppTheme.primaryColor, width: 1.5),
+      ),
+      suffixIcon: suffixIcon,
+    );
   }
 
   String _formatDateTime(DateTime? dt) {
@@ -440,10 +666,14 @@ class _WebDavSyncSheetState extends State<WebDavSyncSheet>
             children: [
               const Icon(Icons.cloud_sync_rounded, color: AppTheme.primaryColor),
               const SizedBox(width: 8),
-              const Expanded(
+              Expanded(
                 child: Text(
                   'WebDAV 云同步与备份',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.bold,
+                    color: AppTheme.textPrimaryOf(context),
+                  ),
                 ),
               ),
               IconButton(
@@ -466,7 +696,7 @@ class _WebDavSyncSheetState extends State<WebDavSyncSheet>
             ),
             child: Row(
               children: [
-                if (syncing || _testing) ...[
+                if (syncing || _testing || _busyBooks) ...[
                   const SizedBox(
                     width: 14,
                     height: 14,
@@ -497,6 +727,7 @@ class _WebDavSyncSheetState extends State<WebDavSyncSheet>
         TabBar(
           controller: _tabs,
           labelColor: AppTheme.primaryColor,
+          unselectedLabelColor: AppTheme.textSecondaryOf(context),
           tabs: const [
             Tab(text: '同步设置与操作'),
             Tab(text: '离线书籍管理'),
@@ -629,11 +860,9 @@ class _WebDavSyncSheetState extends State<WebDavSyncSheet>
             enabled: !syncing,
             keyboardType: TextInputType.url,
             onChanged: (_) => setState(() {}),
-            decoration: const InputDecoration(
+            decoration: _credentialDecoration(
               labelText: 'WebDAV 服务器地址',
               hintText: '例如 https://dav.example.com',
-              border: OutlineInputBorder(),
-              isDense: true,
             ),
           ),
           const SizedBox(height: 10),
@@ -641,11 +870,9 @@ class _WebDavSyncSheetState extends State<WebDavSyncSheet>
             key: const ValueKey('webdav-user-field'),
             controller: _userCtrl,
             enabled: !syncing,
-            decoration: const InputDecoration(
+            decoration: _credentialDecoration(
               labelText: '账号',
               hintText: '填写 WebDAV 登录用户名或邮箱',
-              border: OutlineInputBorder(),
-              isDense: true,
             ),
           ),
           const SizedBox(height: 10),
@@ -654,10 +881,8 @@ class _WebDavSyncSheetState extends State<WebDavSyncSheet>
             controller: _passCtrl,
             enabled: !syncing,
             obscureText: _obscurePassword,
-            decoration: InputDecoration(
+            decoration: _credentialDecoration(
               labelText: '密码 / 应用专用密码',
-              border: const OutlineInputBorder(),
-              isDense: true,
               suffixIcon: IconButton(
                 icon: Icon(
                   _obscurePassword
@@ -855,42 +1080,107 @@ class _WebDavSyncSheetState extends State<WebDavSyncSheet>
     );
   }
 
+  (String, Color) _statusBadgeStyle(
+    BuildContext context,
+    WebDavOfflineBookStatus status,
+  ) {
+    final isDark = AppTheme.isDark(context);
+    return switch (status) {
+      WebDavOfflineBookStatus.synced => (
+        '已同步',
+        isDark ? Colors.greenAccent.shade200 : Colors.green.shade700,
+      ),
+      WebDavOfflineBookStatus.localOnly => (
+        '仅本地',
+        isDark ? Colors.amber.shade300 : Colors.orange.shade800,
+      ),
+      WebDavOfflineBookStatus.remoteOnly => (
+        '仅云端',
+        isDark ? Colors.lightBlue.shade200 : Colors.blue.shade700,
+      ),
+      WebDavOfflineBookStatus.localNewer => (
+        '本地较新',
+        isDark ? Colors.amber.shade300 : Colors.orange.shade800,
+      ),
+      WebDavOfflineBookStatus.remoteNewer => (
+        '云端较新',
+        isDark ? Colors.lightBlue.shade200 : Colors.blue.shade700,
+      ),
+    };
+  }
+
   Widget _buildOfflineBooksTab(bool syncing) {
+    final busy = syncing || _busyBooks;
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
+          padding: const EdgeInsets.fromLTRB(16, 8, 12, 4),
           child: Row(
             children: [
               Expanded(
                 child: Text(
-                  '仅展示已离线书籍（本地导入或已离线下载）；未离线在线书籍仅同步书架信息与进度。',
+                  '管理本地与云端已离线书籍；长按或多选可批量清理。',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 12,
                     color: AppTheme.textSecondaryOf(context),
                   ),
                 ),
               ),
+              if (_offlineBooks.isNotEmpty)
+                TextButton.icon(
+                  key: const ValueKey('webdav-batch-toggle-btn'),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  icon: Icon(
+                    _isBookSelectionMode
+                        ? Icons.close_rounded
+                        : Icons.checklist_rounded,
+                    size: 17,
+                  ),
+                  label: Text(
+                    _isBookSelectionMode ? '退出选择' : '多选',
+                    style: const TextStyle(fontSize: 12.5),
+                  ),
+                  onPressed: busy
+                      ? null
+                      : () => setState(() {
+                          _isBookSelectionMode = !_isBookSelectionMode;
+                          if (!_isBookSelectionMode) {
+                            _selectedBookIds.clear();
+                          }
+                        }),
+                ),
               TextButton.icon(
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                ),
                 icon: _busyBooks
                     ? const SizedBox(
                         width: 14,
                         height: 14,
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
-                    : const Icon(Icons.refresh, size: 18),
-                label: const Text('刷新'),
-                onPressed: syncing || _busyBooks ? null : _refreshOfflineBooks,
+                    : const Icon(Icons.refresh, size: 17),
+                label: const Text('刷新', style: TextStyle(fontSize: 12.5)),
+                onPressed: busy ? null : _refreshOfflineBooks,
               ),
             ],
           ),
         ),
         Expanded(
           child: _offlineBooks.isEmpty
-              ? const Center(
+              ? Center(
                   child: Text(
                     '暂无本地或云端离线书籍',
-                    style: TextStyle(color: Colors.black45),
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      color: AppTheme.textSecondaryOf(context),
+                    ),
                   ),
                 )
               : ListView.separated(
@@ -900,159 +1190,329 @@ class _WebDavSyncSheetState extends State<WebDavSyncSheet>
                   itemBuilder: (context, index) {
                     final item = _offlineBooks[index];
                     final isItemBusy = _activeBookId == item.bookId;
-                    final (label, color) = switch (item.status) {
-                      WebDavOfflineBookStatus.synced => (
-                        '已同步',
-                        Colors.green.shade700,
-                      ),
-                      WebDavOfflineBookStatus.localOnly => (
-                        '仅本地',
-                        Colors.orange.shade800,
-                      ),
-                      WebDavOfflineBookStatus.remoteOnly => (
-                        '仅云端',
-                        Colors.blue.shade700,
-                      ),
-                      WebDavOfflineBookStatus.localNewer => (
-                        '本地较新',
-                        Colors.orange.shade800,
-                      ),
-                      WebDavOfflineBookStatus.remoteNewer => (
-                        '云端较新',
-                        Colors.blue.shade700,
-                      ),
-                    };
+                    final isSelected = _selectedBookIds.contains(item.bookId);
+                    final (label, color) = _statusBadgeStyle(
+                      context,
+                      item.status,
+                    );
                     final chapters =
                         item.localMeta?.chapterCount ??
                         item.remoteMeta?.chapterCount ??
                         0;
+                    final chapterLabel = chapters > 0 ? '$chapters 章 · ' : '';
+
                     return Card(
                       margin: EdgeInsets.zero,
-                      child: Padding(
-                        padding: const EdgeInsets.all(12),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        side: BorderSide(
+                          color: isSelected
+                              ? AppTheme.primaryColor
+                              : AppTheme.dividerOf(context),
+                          width: isSelected ? 1.5 : 1,
+                        ),
+                      ),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(12),
+                        onTap: _isBookSelectionMode && !busy
+                            ? () => _toggleBookSelection(item.bookId)
+                            : null,
+                        onLongPress: !busy && !_isBookSelectionMode
+                            ? () => setState(() {
+                                _isBookSelectionMode = true;
+                                _selectedBookIds.add(item.bookId);
+                              })
+                            : null,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
                                 children: [
-                                  Row(
-                                    children: [
-                                      Flexible(
-                                        child: Text(
-                                          item.bookName,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                            fontWeight: FontWeight.w600,
-                                            fontSize: 14,
-                                          ),
+                                  if (_isBookSelectionMode) ...[
+                                    SizedBox(
+                                      width: 24,
+                                      height: 24,
+                                      child: Checkbox(
+                                        value: isSelected,
+                                        activeColor: AppTheme.primaryColor,
+                                        materialTapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                        onChanged: busy
+                                            ? null
+                                            : (_) => _toggleBookSelection(
+                                                item.bookId,
+                                              ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                  ],
+                                  Expanded(
+                                    child: Text(
+                                      item.bookName,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.w600,
+                                        fontSize: 14,
+                                        color: AppTheme.textPrimaryOf(context),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: color.withValues(alpha: 0.14),
+                                      borderRadius: BorderRadius.circular(4),
+                                    ),
+                                    child: Text(
+                                      label,
+                                      maxLines: 1,
+                                      softWrap: false,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: color,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              Row(
+                                children: [
+                                  if (_isBookSelectionMode)
+                                    const SizedBox(width: 32),
+                                  Expanded(
+                                    child: Text(
+                                      '${item.author} · $chapterLabel${item.formattedSize}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: AppTheme.textSecondaryOf(
+                                          context,
                                         ),
                                       ),
-                                      const SizedBox(width: 8),
-                                      Container(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 6,
-                                          vertical: 2,
+                                    ),
+                                  ),
+                                  if (!_isBookSelectionMode) ...[
+                                    const SizedBox(width: 8),
+                                    if (isItemBusy)
+                                      const SizedBox(
+                                        width: 20,
+                                        height: 20,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
                                         ),
-                                        decoration: BoxDecoration(
-                                          color: color.withValues(alpha: 0.12),
-                                          borderRadius: BorderRadius.circular(4),
-                                        ),
-                                        child: Text(
-                                          label,
-                                          style: TextStyle(
-                                            fontSize: 11,
-                                            color: color,
-                                            fontWeight: FontWeight.w600,
+                                      )
+                                    else ...[
+                                      if (item.localMeta != null)
+                                        OutlinedButton(
+                                          style: OutlinedButton.styleFrom(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 10,
+                                              vertical: 4,
+                                            ),
+                                            minimumSize: const Size(0, 30),
+                                            tapTargetSize: MaterialTapTargetSize
+                                                .shrinkWrap,
+                                            textStyle: const TextStyle(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w500,
+                                            ),
+                                          ),
+                                          onPressed: busy
+                                              ? null
+                                              : () => _uploadSingleBook(item),
+                                          child: const Text(
+                                            '上传',
+                                            maxLines: 1,
+                                            softWrap: false,
                                           ),
                                         ),
+                                      if (item.localMeta != null &&
+                                          item.remoteMeta != null)
+                                        const SizedBox(width: 6),
+                                      if (item.remoteMeta != null)
+                                        FilledButton.tonal(
+                                          style: FilledButton.styleFrom(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 10,
+                                              vertical: 4,
+                                            ),
+                                            minimumSize: const Size(0, 30),
+                                            tapTargetSize: MaterialTapTargetSize
+                                                .shrinkWrap,
+                                            textStyle: const TextStyle(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w500,
+                                            ),
+                                          ),
+                                          onPressed: busy
+                                              ? null
+                                              : () => _downloadSingleBook(item),
+                                          child: const Text(
+                                            '下载',
+                                            maxLines: 1,
+                                            softWrap: false,
+                                          ),
+                                        ),
+                                      const SizedBox(width: 2),
+                                      IconButton(
+                                        key: ValueKey(
+                                          'webdav-delete-${item.bookId}',
+                                        ),
+                                        tooltip: '删除离线书籍',
+                                        visualDensity: VisualDensity.compact,
+                                        constraints: const BoxConstraints(
+                                          minWidth: 30,
+                                          minHeight: 30,
+                                        ),
+                                        padding: EdgeInsets.zero,
+                                        icon: const Icon(
+                                          Icons.delete_outline,
+                                          size: 19,
+                                          color: Colors.redAccent,
+                                        ),
+                                        onPressed: busy
+                                            ? null
+                                            : () => _deleteSingleBook(item),
                                       ),
                                     ],
-                                  ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    '${item.author} · $chapters 章 · ${item.formattedSize}',
-                                    style: const TextStyle(
-                                      fontSize: 12,
-                                      color: Colors.black54,
-                                    ),
-                                  ),
+                                  ],
                                 ],
                               ),
-                            ),
-                            const SizedBox(width: 8),
-                            if (isItemBusy)
-                              const SizedBox(
-                                width: 20,
-                                height: 20,
-                                child: CircularProgressIndicator(strokeWidth: 2),
-                              )
-                            else
-                              Wrap(
-                                spacing: 4,
-                                crossAxisAlignment: WrapCrossAlignment.center,
-                                children: [
-                                  if (item.localMeta != null)
-                                    OutlinedButton(
-                                      style: OutlinedButton.styleFrom(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 10,
-                                          vertical: 6,
-                                        ),
-                                        minimumSize: const Size(0, 32),
-                                        tapTargetSize:
-                                            MaterialTapTargetSize.shrinkWrap,
-                                      ),
-                                      onPressed: syncing
-                                          ? null
-                                          : () => _uploadSingleBook(item),
-                                      child: const Text('上传'),
-                                    ),
-                                  if (item.remoteMeta != null)
-                                    FilledButton.tonal(
-                                      style: FilledButton.styleFrom(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 10,
-                                          vertical: 6,
-                                        ),
-                                        minimumSize: const Size(0, 32),
-                                        tapTargetSize:
-                                            MaterialTapTargetSize.shrinkWrap,
-                                      ),
-                                      onPressed: syncing
-                                          ? null
-                                          : () => _downloadSingleBook(item),
-                                      child: const Text('下载'),
-                                    ),
-                                  IconButton(
-                                    key: ValueKey('webdav-delete-${item.bookId}'),
-                                    tooltip: '删除离线书籍',
-                                    visualDensity: VisualDensity.compact,
-                                    constraints: const BoxConstraints(
-                                      minWidth: 32,
-                                      minHeight: 32,
-                                    ),
-                                    padding: EdgeInsets.zero,
-                                    icon: const Icon(
-                                      Icons.delete_outline,
-                                      size: 20,
-                                      color: Colors.redAccent,
-                                    ),
-                                    onPressed: syncing
-                                        ? null
-                                        : () => _deleteSingleBook(item),
-                                  ),
-                                ],
-                              ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
                     );
                   },
                 ),
         ),
+        if (_isBookSelectionMode) _buildBooksBatchBottomBar(busy),
       ],
+    );
+  }
+
+  Widget _buildBooksBatchBottomBar(bool busy) {
+    final count = _selectedBookIds.length;
+    final allSelected =
+        _offlineBooks.isNotEmpty && count == _offlineBooks.length;
+    return Container(
+      key: const ValueKey('webdav-batch-bottom-bar'),
+      decoration: BoxDecoration(
+        color: AppTheme.surfaceOf(context),
+        border: Border(top: BorderSide(color: AppTheme.dividerOf(context))),
+      ),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '已选 $count 本',
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: AppTheme.textSecondaryOf(context),
+                  ),
+                ),
+              ),
+              TextButton(
+                key: const ValueKey('webdav-batch-select-all-btn'),
+                onPressed: busy ? null : _toggleSelectAllBooks,
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 6,
+                  ),
+                  minimumSize: const Size(0, 36),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  visualDensity: VisualDensity.compact,
+                  textStyle: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                child: Text(
+                  allSelected ? '取消全选' : '全选',
+                  maxLines: 1,
+                  softWrap: false,
+                ),
+              ),
+              const SizedBox(width: 4),
+              TextButton(
+                onPressed: busy
+                    ? null
+                    : () => setState(() {
+                        _isBookSelectionMode = false;
+                        _selectedBookIds.clear();
+                      }),
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 6,
+                  ),
+                  minimumSize: const Size(0, 36),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  visualDensity: VisualDensity.compact,
+                  textStyle: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                child: const Text('取消', maxLines: 1, softWrap: false),
+              ),
+              const SizedBox(width: 6),
+              FilledButton.icon(
+                key: const ValueKey('webdav-batch-delete-btn'),
+                onPressed: busy || count == 0 ? null : _deleteSelectedBooks,
+                icon: const Icon(Icons.delete_outline, size: 16),
+                label: Text(
+                  '删除 ($count)',
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                style: FilledButton.styleFrom(
+                  backgroundColor: Colors.red,
+                  foregroundColor: Colors.white,
+                  disabledBackgroundColor: Colors.red.withValues(alpha: 0.35),
+                  disabledForegroundColor: Colors.white70,
+                  textStyle: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
+                  ),
+                  minimumSize: const Size(0, 36),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(18),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

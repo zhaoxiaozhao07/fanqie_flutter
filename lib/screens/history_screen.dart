@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import '../widgets/book_page_route.dart';
 import 'package:flutter/material.dart';
 import '../widgets/book_cover_widget.dart';
@@ -6,9 +8,11 @@ import '../models/download_history.dart';
 import '../models/reading_history.dart';
 import '../models/chapter.dart';
 import '../services/api_service.dart';
+import '../services/bookshelf_service.dart';
 import '../services/history_service.dart';
 import '../services/download_service.dart';
 import '../services/reading_history_service.dart';
+import '../webdav/services/webdav_sync_service.dart';
 import '../widgets/history_card.dart';
 import '../widgets/loading_widget.dart';
 import '../widgets/download_action_button.dart';
@@ -194,48 +198,93 @@ class HistoryScreenState extends State<HistoryScreen>
     );
 
     if (confirmed == true && mounted) {
+      final webdavService = WebDavSyncService();
       if (_tabController.index == 0) {
+        final selectedIds = _selectedReadingIds.toList();
         final removed = _readingList
             .where((r) => _selectedReadingIds.contains(r.bookId))
             .toList();
-        await _readingHistoryService.deleteHistories(
-          _selectedReadingIds.toList(),
-        );
-        _isReadingSelectionMode = false;
-        _selectedReadingIds.clear();
-        await _loadReadingHistory(silent: true);
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('已删除 ${removed.length} 条阅读历史'),
-              action: SnackBarAction(
-                label: '撤销',
-                onPressed: () async {
-                  for (final item in removed.reversed) {
-                    await _readingHistoryService.recordReading(
-                      book: item.toBook(),
-                      chapterIndex: item.lastReadChapterIndex,
-                      chapterTitle: item.lastReadChapterTitle,
-                    );
-                  }
-                  if (mounted) await _loadReadingHistory(silent: true);
-                },
-              ),
-            ),
+        await _readingHistoryService.deleteHistories(selectedIds);
+        if (webdavService.config.canSync) {
+          unawaited(
+            webdavService
+                .triggerLightweightProgressSync(force: true)
+                .catchError((_) => null),
           );
         }
+        setState(() {
+          _isReadingSelectionMode = false;
+          _selectedReadingIds.clear();
+        });
+        await _loadReadingHistory(silent: true);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          ScaffoldMessenger.of(context)
+            ..hideCurrentSnackBar()
+            ..showSnackBar(
+              SnackBar(
+                content: Text('已删除 ${removed.length} 条阅读历史'),
+                behavior: SnackBarBehavior.floating,
+                margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                action: SnackBarAction(
+                  label: '撤销',
+                  onPressed: () async {
+                    for (final item in removed.reversed) {
+                      await _readingHistoryService.recordReading(
+                        book: item.toBook(),
+                        chapterIndex: item.lastReadChapterIndex,
+                        chapterTitle: item.lastReadChapterTitle,
+                      );
+                    }
+                    if (webdavService.config.canSync) {
+                      unawaited(
+                        webdavService
+                            .triggerLightweightProgressSync(force: true)
+                            .catchError((_) => null),
+                      );
+                    }
+                    if (mounted) await _loadReadingHistory(silent: true);
+                  },
+                ),
+              ),
+            );
+        });
       } else {
-        await _downloadHistoryService.deleteHistories(
-          _selectedDownloadIds.toList(),
-        );
-        _isDownloadSelectionMode = false;
-        _selectedDownloadIds.clear();
-        _loadDownloadHistory();
-        if (mounted) {
-          ScaffoldMessenger.of(
-            context,
-          ).showSnackBar(const SnackBar(content: Text('已删除选中的记录')));
+        final selectedIds = _selectedDownloadIds.toList();
+        await _downloadHistoryService.deleteHistories(selectedIds);
+        final shelf = BookshelfService();
+        await shelf.initialize();
+        for (final id in selectedIds) {
+          if (!shelf.isInBookshelf(id)) {
+            await webdavService.deleteLocalOfflineBook(
+              id,
+              removeDownloadRecord: false,
+            );
+          }
         }
+        setState(() {
+          _isDownloadSelectionMode = false;
+          _selectedDownloadIds.clear();
+        });
+        unawaited(_loadDownloadHistory());
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          ScaffoldMessenger.of(context)
+            ..hideCurrentSnackBar()
+            ..showSnackBar(
+              SnackBar(
+                content: const Text('已删除选中的下载记录'),
+                behavior: SnackBarBehavior.floating,
+                margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
+            );
+        });
       }
     }
   }
@@ -266,16 +315,32 @@ class HistoryScreenState extends State<HistoryScreen>
     if (confirmed == true && mounted) {
       if (isReading) {
         await _readingHistoryService.clearAll();
-        _loadReadingHistory();
+        if (WebDavSyncService().config.canSync) {
+          unawaited(
+            WebDavSyncService()
+                .triggerLightweightProgressSync(force: true)
+                .catchError((_) => null),
+          );
+        }
+        unawaited(_loadReadingHistory());
       } else {
         await _downloadHistoryService.clearAllHistory();
-        _loadDownloadHistory();
+        unawaited(_loadDownloadHistory());
       }
 
       if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('已清空全部记录')));
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: const Text('已清空全部记录'),
+              behavior: SnackBarBehavior.floating,
+              margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+            ),
+          );
       }
     }
   }
@@ -388,7 +453,7 @@ class HistoryScreenState extends State<HistoryScreen>
           controller: _tabController,
           indicatorColor: AppTheme.primaryColor,
           labelColor: AppTheme.primaryColor,
-          unselectedLabelColor: AppTheme.textSecondary,
+          unselectedLabelColor: AppTheme.textSecondaryOf(context),
           labelStyle: const TextStyle(
             fontWeight: FontWeight.bold,
             fontSize: 15,
@@ -520,9 +585,9 @@ class HistoryScreenState extends State<HistoryScreen>
                     const SizedBox(height: 4),
                     Text(
                       '作者: ${item.author}',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 12,
-                        color: AppTheme.textSecondary,
+                        color: AppTheme.textSecondaryOf(context),
                       ),
                       maxLines: 1,
                     ),
@@ -543,9 +608,9 @@ class HistoryScreenState extends State<HistoryScreen>
                         ),
                         Text(
                           _formatTime(item.lastReadTime),
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 10,
-                            color: AppTheme.textHint,
+                            color: AppTheme.textHintOf(context),
                           ),
                         ),
                       ],
@@ -557,9 +622,9 @@ class HistoryScreenState extends State<HistoryScreen>
                           item.lastReadPreview,
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 11,
-                            color: AppTheme.textSecondary,
+                            color: AppTheme.textSecondaryOf(context),
                           ),
                         ),
                       ),
@@ -664,6 +729,18 @@ class HistoryScreenState extends State<HistoryScreen>
                 history: history,
                 isSelectionMode: _isDownloadSelectionMode,
                 isSelected: isSelected,
+                onCheckChanged: (_) {
+                  setState(() {
+                    if (isSelected) {
+                      _selectedDownloadIds.remove(history.bookId);
+                      if (_selectedDownloadIds.isEmpty) {
+                        _isDownloadSelectionMode = false;
+                      }
+                    } else {
+                      _selectedDownloadIds.add(history.bookId);
+                    }
+                  });
+                },
                 onTap: () {
                   if (_isDownloadSelectionMode) {
                     setState(() {
@@ -841,45 +918,94 @@ class HistoryScreenState extends State<HistoryScreen>
   }
 
   Widget _buildBatchBottomBar() {
+    final count = _currentSelectedCount;
     return Container(
-      padding: EdgeInsets.fromLTRB(
-        16,
-        8,
-        16,
-        MediaQuery.of(context).padding.bottom + 8,
-      ),
+      key: const ValueKey('history-batch-bottom-bar'),
       decoration: BoxDecoration(
-        color: Colors.white,
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.08),
-            blurRadius: 6,
-            offset: const Offset(0, -2),
-          ),
-        ],
+        color: AppTheme.surfaceOf(context),
+        border: Border(
+          top: BorderSide(color: AppTheme.dividerOf(context)),
+        ),
+        boxShadow: AppTheme.isDark(context)
+            ? null
+            : [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.06),
+                  blurRadius: 6,
+                  offset: const Offset(0, -2),
+                ),
+              ],
       ),
-      child: Row(
-        children: [
-          Text(
-            '已选 $_currentSelectedCount 项',
-            style: const TextStyle(fontSize: 14, color: AppTheme.textSecondary),
-          ),
-          const Spacer(),
-          TextButton(onPressed: _exitSelectionMode, child: const Text('取消')),
-          const SizedBox(width: 8),
-          ElevatedButton.icon(
-            onPressed: _currentSelectedCount == 0 ? null : _deleteSelected,
-            icon: const Icon(Icons.delete_outline, size: 18),
-            label: Text('删除 ($countText)'),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.red,
-              foregroundColor: Colors.white,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(20),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '已选 $count 项',
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: AppTheme.textSecondaryOf(context),
+                  ),
+                ),
               ),
-            ),
+              TextButton(
+                onPressed: _exitSelectionMode,
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  minimumSize: const Size(0, 36),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  visualDensity: VisualDensity.compact,
+                  textStyle: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                child: const Text('取消', maxLines: 1, softWrap: false),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.icon(
+                key: const ValueKey('history-batch-delete-btn'),
+                onPressed: count == 0 ? null : _deleteSelected,
+                icon: const Icon(Icons.delete_outline, size: 16),
+                label: Text(
+                  '删除 ($countText)',
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                style: FilledButton.styleFrom(
+                  backgroundColor: Colors.red,
+                  foregroundColor: Colors.white,
+                  disabledBackgroundColor: Colors.red.withValues(alpha: 0.35),
+                  disabledForegroundColor: Colors.white70,
+                  textStyle: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 8,
+                  ),
+                  minimumSize: const Size(0, 36),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(18),
+                  ),
+                ),
+              ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }

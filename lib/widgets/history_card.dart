@@ -43,14 +43,22 @@ class HistoryCard extends StatelessWidget {
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // 选择模式下显示 Checkbox
+                // 选择模式下显示紧凑 Checkbox
                 if (isSelectionMode) ...[
-                  Checkbox(
-                    value: isSelected,
-                    onChanged: onCheckChanged,
-                    activeColor: AppTheme.primaryColor,
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: SizedBox(
+                      width: 24,
+                      height: 24,
+                      child: Checkbox(
+                        value: isSelected,
+                        onChanged: onCheckChanged,
+                        activeColor: AppTheme.primaryColor,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                    ),
                   ),
-                  const SizedBox(width: 8),
+                  const SizedBox(width: 10),
                 ],
                 // 封面图片
                 _buildCover(),
@@ -101,7 +109,11 @@ class HistoryCard extends StatelessWidget {
         // 作者
         Row(
           children: [
-            Icon(Icons.person_outline, size: 14, color: AppTheme.textSecondary),
+            Icon(
+              Icons.person_outline,
+              size: 14,
+              color: AppTheme.textSecondaryOf(context),
+            ),
             const SizedBox(width: 4),
             Expanded(
               child: Text(
@@ -115,25 +127,41 @@ class HistoryCard extends StatelessWidget {
         ),
         const SizedBox(height: 6),
 
-        // 下载信息
-        Row(
+        // 下载信息（使用 Wrap 防止窄屏及多选模式下横向溢出）
+        Wrap(
+          spacing: 12,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            Icon(Icons.access_time, size: 14, color: AppTheme.textSecondary),
-            const SizedBox(width: 4),
-            Text(
-              history.formattedDownloadTime,
-              style: Theme.of(context).textTheme.bodySmall,
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.access_time,
+                  size: 14,
+                  color: AppTheme.textSecondaryOf(context),
+                ),
+                const SizedBox(width: 4),
+                Text(
+                  history.formattedDownloadTime,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
             ),
-            const SizedBox(width: 12),
-            Icon(
-              Icons.folder_outlined,
-              size: 14,
-              color: AppTheme.textSecondary,
-            ),
-            const SizedBox(width: 4),
-            Text(
-              history.formattedFileSize,
-              style: Theme.of(context).textTheme.bodySmall,
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.folder_outlined,
+                  size: 14,
+                  color: AppTheme.textSecondaryOf(context),
+                ),
+                const SizedBox(width: 4),
+                Text(
+                  history.formattedFileSize,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
             ),
           ],
         ),

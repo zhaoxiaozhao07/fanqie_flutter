@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/bookmark.dart';
 import '../models/book.dart';
+import '../webdav/services/webdav_tombstone_store.dart';
 import 'reader_text.dart';
 import 'reader_trash_service.dart';
 
@@ -266,6 +267,11 @@ class BookmarkService {
       items: removed.map((e) => e.toJson()).toList(),
     );
     await _saveBookmarks(bookId, list.where((e) => !test(e)).toList());
+    await WebDavTombstoneStore.recordAnnotationsState(
+      'bookmarks_$bookId',
+      removed.map((e) => e.id),
+      deleted: true,
+    );
     return entry;
   });
   Future<ReadingNote> addNote({
@@ -387,6 +393,11 @@ class BookmarkService {
       items: removed.map((e) => e.toJson()).toList(),
     );
     await _saveNotes(bookId, list.where((e) => !test(e)).toList());
+    await WebDavTombstoneStore.recordAnnotationsState(
+      'notes_$bookId',
+      removed.map((e) => e.id),
+      deleted: true,
+    );
     return entry;
   });
 
@@ -464,6 +475,13 @@ class BookmarkService {
         await _saveBookmarks(
           bookId,
           current.values.map(Bookmark.fromJson).toList(),
+        );
+      }
+      if (entry.action == 'delete') {
+        await WebDavTombstoneStore.recordAnnotationsState(
+          entry.targetKey,
+          entry.items.map((e) => e['id']?.toString() ?? ''),
+          deleted: false,
         );
       }
     });

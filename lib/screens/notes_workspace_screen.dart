@@ -785,34 +785,80 @@ class NotesWorkspaceScreenState extends State<NotesWorkspaceScreen> {
             if (_loading || _exporting || _opening != null)
               const LinearProgressIndicator(minHeight: 2),
             if (_selecting)
-              Wrap(
-                spacing: 8,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  Text('已选 ${_selected.length} 条'),
-                  TextButton(
-                    onPressed: () => setState(() {
-                      if (_selected.length == _filtered.length) {
-                        _selected.clear();
-                      } else {
-                        _selected.addAll(_filtered.map((e) => e.key));
-                      }
-                    }),
-                    child: const Text('全选 / 取消'),
-                  ),
-                  TextButton(
-                    onPressed: _selected.isEmpty || _mutating != null
-                        ? null
-                        : () => _bulk(deleting: false),
-                    child: const Text('批量加标签'),
-                  ),
-                  TextButton(
-                    onPressed: _selected.isEmpty || _mutating != null
-                        ? null
-                        : () => _bulk(deleting: true),
-                    child: const Text('移入回收站'),
-                  ),
-                ],
+              Container(
+                margin: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  color: Theme.of(context).colorScheme.surfaceContainerHighest
+                      .withValues(alpha: 0.45),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: Theme.of(context).dividerColor),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '已选 ${_selected.length} 条',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    TextButton(
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        minimumSize: const Size(0, 32),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onPressed: () => setState(() {
+                        if (_selected.length == _filtered.length) {
+                          _selected.clear();
+                        } else {
+                          _selected.addAll(_filtered.map((e) => e.key));
+                        }
+                      }),
+                      child: const Text(
+                        '全选 / 取消',
+                        style: TextStyle(fontSize: 12.5),
+                      ),
+                    ),
+                    TextButton(
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        minimumSize: const Size(0, 32),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onPressed: _selected.isEmpty || _mutating != null
+                          ? null
+                          : () => _bulk(deleting: false),
+                      child: const Text(
+                        '批量加标签',
+                        style: TextStyle(fontSize: 12.5),
+                      ),
+                    ),
+                    TextButton(
+                      style: TextButton.styleFrom(
+                        foregroundColor: Colors.red,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        minimumSize: const Size(0, 32),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onPressed: _selected.isEmpty || _mutating != null
+                          ? null
+                          : () => _bulk(deleting: true),
+                      child: const Text(
+                        '移入回收站',
+                        style: TextStyle(fontSize: 12.5),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             Expanded(
               child: _filtered.isEmpty

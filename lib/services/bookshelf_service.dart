@@ -4,6 +4,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/book.dart';
 import '../models/chapter.dart';
 import '../models/bookshelf_book.dart';
+import '../webdav/services/webdav_tombstone_store.dart';
 import 'api_service.dart';
 import 'reader_trash_service.dart';
 
@@ -191,6 +192,7 @@ class BookshelfService {
   }) async {
     await initialize();
     if (isInBookshelf(book.bookId)) {
+      await WebDavTombstoneStore.clearBookshelfRemoved([book.bookId]);
       if (chapterIndex != null || chapterTitle != null) {
         await updateReadingProgress(
           book.bookId,
@@ -201,16 +203,20 @@ class BookshelfService {
       return;
     }
 
+    final now = _clock();
     _membership[book.bookId] = (_membership[book.bookId] ?? 0) + 1;
     _books.add(
       BookshelfBook.fromBook(
         book,
         chapterIndex: chapterIndex,
         chapterTitle: chapterTitle,
-        readTime: chapterIndex != null ? DateTime.now() : null,
+        readTime: chapterIndex != null ? now : null,
         totalChapters: totalChapters,
+        addedTime: now,
+        updatedAt: now,
       ),
     );
+    await WebDavTombstoneStore.clearBookshelfRemoved([book.bookId]);
     await _save();
   }
 
@@ -243,6 +249,10 @@ class BookshelfService {
     _books.removeWhere((b) => idSet.contains(b.bookId));
     try {
       await _save();
+      await WebDavTombstoneStore.recordBookshelfRemoved(
+        removed.map((e) => e.bookId),
+        at: _clock(),
+      );
     } catch (_) {
       _books.addAll(removed.where((e) => !isInBookshelf(e.bookId)));
       rethrow;
@@ -253,15 +263,22 @@ class BookshelfService {
   Future<void> flush() => _writes;
   Future<void> restoreSnapshots(ReaderTrashEntry entry) async {
     await initialize();
+    final now = _clock();
+    final restoredIds = <String>[];
     for (final json in entry.items) {
       final book = BookshelfBook.fromJson(json);
       final current = getBook(book.bookId);
       if (current != null) {
-        // Never replace reading progress accumulated after a book was removed.
+        // 保留移除后新产生的阅读进度，同时确保清除旧删除墓碑
+        restoredIds.add(book.bookId);
         continue;
       }
       _membership[book.bookId] = (_membership[book.bookId] ?? 0) + 1;
-      _books.add(book);
+      _books.add(book.copyWith(updatedAt: now));
+      restoredIds.add(book.bookId);
+    }
+    if (restoredIds.isNotEmpty) {
+      await WebDavTombstoneStore.clearBookshelfRemoved(restoredIds);
     }
     await _save();
   }

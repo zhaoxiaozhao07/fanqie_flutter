@@ -18,6 +18,7 @@ import 'reader_screen.dart';
 import 'search_results_screen.dart';
 import '../services/reader_platform.dart';
 import '../services/reader_settings_repository.dart';
+import '../webdav/services/webdav_sync_service.dart';
 
 /// 书籍详情页面
 class BookDetailScreen extends StatefulWidget {
@@ -307,6 +308,13 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       chapterIndex: _lastReadIndex,
       chapterTitle: _lastReadTitle,
     );
+    if (WebDavSyncService().config.canSync) {
+      unawaited(
+        WebDavSyncService()
+            .triggerLightweightProgressSync(force: true)
+            .catchError((_) => null),
+      );
+    }
 
     if (mounted) {
       setState(() {
@@ -824,6 +832,9 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
                   icon: const Icon(Icons.menu_book_rounded, size: 20),
                   label: Text(
                     readText,
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       fontWeight: FontWeight.bold,
                       fontSize: 15,
@@ -832,7 +843,10 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
                   style: ElevatedButton.styleFrom(
                     backgroundColor: AppTheme.primaryColor,
                     foregroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 12,
+                    ),
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(24),
                     ),

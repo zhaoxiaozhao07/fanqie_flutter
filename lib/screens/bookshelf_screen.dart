@@ -599,9 +599,18 @@ class BookshelfScreenState extends State<BookshelfScreen> with RouteAware {
     final selectedIds = _selectedBookIds.toList();
     final isDownloadedTab = _currentSubTab == 1;
     final downloadedIdSet = _downloadedBooks.map((d) => d.bookId).toSet();
+    final hasLocalImports =
+        !isDownloadedTab && selectedIds.any((id) => id.startsWith('local_'));
     final hasRelatedDownloads =
         !isDownloadedTab && selectedIds.any(downloadedIdSet.contains);
+    final hasLocalCacheOption = hasRelatedDownloads || hasLocalImports;
     var removeDownloadsToo = hasRelatedDownloads;
+
+    final webdavService = WebDavSyncService();
+    await webdavService.initialize();
+    if (!mounted) return;
+    final hasWebDav = webdavService.config.hasCredentials;
+    var removeRemoteCloudToo = false;
 
     final dialogTitle = isDownloadedTab ? '删除已下载书籍' : '移出书架';
     final dialogContent = isDownloadedTab
@@ -618,17 +627,37 @@ class BookshelfScreenState extends State<BookshelfScreen> with RouteAware {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(dialogContent),
-              if (hasRelatedDownloads) ...[
-                const SizedBox(height: 12),
+              if (hasLocalCacheOption) ...[
+                const SizedBox(height: 10),
                 CheckboxListTile(
                   contentPadding: EdgeInsets.zero,
                   dense: true,
+                  visualDensity: VisualDensity.compact,
                   controlAffinity: ListTileControlAffinity.leading,
                   value: removeDownloadsToo,
                   onChanged: (v) =>
                       setDialogState(() => removeDownloadsToo = v ?? false),
+                  title: Text(
+                    hasLocalImports && !hasRelatedDownloads
+                        ? '同时删除本地离线正文文件（不可从回收站恢复正文）'
+                        : '同时移除下载记录与本地离线缓存',
+                    style: const TextStyle(fontSize: 13),
+                  ),
+                ),
+              ],
+              if (hasWebDav) ...[
+                const SizedBox(height: 4),
+                CheckboxListTile(
+                  key: const ValueKey('shelf-delete-remote-checkbox'),
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  visualDensity: VisualDensity.compact,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  value: removeRemoteCloudToo,
+                  onChanged: (v) =>
+                      setDialogState(() => removeRemoteCloudToo = v ?? false),
                   title: const Text(
-                    '同时移除下载记录与本地离线缓存',
+                    '同时从 WebDAV 云端彻底删除备份',
                     style: TextStyle(fontSize: 13),
                   ),
                 ),
@@ -640,9 +669,10 @@ class BookshelfScreenState extends State<BookshelfScreen> with RouteAware {
               onPressed: () => Navigator.pop(ctx, false),
               child: const Text('取消'),
             ),
-            TextButton(
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: Colors.red),
               onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('删除', style: TextStyle(color: Colors.red)),
+              child: const Text('删除'),
             ),
           ],
         ),
@@ -656,17 +686,27 @@ class BookshelfScreenState extends State<BookshelfScreen> with RouteAware {
           await _downloadHistoryService.deleteHistories(selectedIds);
           for (final id in selectedIds) {
             if (!_bookshelfService.isInBookshelf(id)) {
-              await WebDavSyncService().deleteLocalOfflineBook(id);
+              await webdavService.deleteLocalOfflineBook(
+                id,
+                removeDownloadRecord: false,
+              );
             }
           }
         } else {
           undo = await _bookshelfService.removeMultipleWithUndo(selectedIds);
           if (removeDownloadsToo) {
-            final toClean = selectedIds.where(downloadedIdSet.contains).toList();
-            if (toClean.isNotEmpty) {
-              await _downloadHistoryService.deleteHistories(toClean);
-              for (final id in toClean) {
-                await WebDavSyncService().deleteLocalOfflineBook(id);
+            final toCleanDownloads = selectedIds
+                .where(downloadedIdSet.contains)
+                .toList();
+            if (toCleanDownloads.isNotEmpty) {
+              await _downloadHistoryService.deleteHistories(toCleanDownloads);
+            }
+            for (final id in selectedIds) {
+              if (downloadedIdSet.contains(id) || id.startsWith('local_')) {
+                await webdavService.deleteLocalOfflineBook(
+                  id,
+                  removeDownloadRecord: false,
+                );
               }
             }
           }
@@ -680,27 +720,63 @@ class BookshelfScreenState extends State<BookshelfScreen> with RouteAware {
         return;
       }
 
+      if (removeRemoteCloudToo && hasWebDav) {
+        unawaited(
+          webdavService
+              .deleteRemoteBooks(
+                selectedIds,
+                removeFromCloudShelf: !isDownloadedTab,
+              )
+              .catchError((_) {}),
+        );
+      } else if (!isDownloadedTab && webdavService.config.canSync) {
+        // 立即将书架移除墓碑后台同步至 WebDAV 云端，防止云端残留旧书架记录
+        unawaited(
+          webdavService
+              .triggerLightweightProgressSync(force: true)
+              .catchError((_) => null),
+        );
+      }
+
       setState(() {
         _selectedBookIds.clear();
         _isSelectionMode = false;
       });
-      _loadData();
+      unawaited(_loadData());
 
-      if (mounted) {
-        if (undo != null) {
+      // 等待底部批量栏卸载帧完成后再弹出浮动提示栏，彻底消除底部几何高度跳变与遮挡错位
+      final capturedUndo = undo;
+      final cleanedLocal = removeDownloadsToo;
+      final cleanedCloud = removeRemoteCloudToo && hasWebDav;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (capturedUndo != null && !cleanedLocal && !cleanedCloud) {
           showReaderUndo(
             context,
-            removeDownloadsToo ? '已移出书架并清理下载记录' : '已移出书架，原书、进度和笔记保留',
-            [undo],
+            '已移出书架，原书、进度和笔记保留',
+            [capturedUndo],
           );
           return;
         }
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(isDownloadedTab ? '已删除选中的下载记录' : '已将选中的书籍移出书架'),
-          ),
-        );
-      }
+        final msg = isDownloadedTab
+            ? (cleanedCloud ? '已删除下载记录并清理云端备份' : '已删除选中的下载记录')
+            : (cleanedCloud
+                  ? '已移出书架并同步删除云端备份'
+                  : '已移出书架并清理离线缓存');
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(msg),
+              behavior: SnackBarBehavior.floating,
+              margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+              duration: const Duration(seconds: 3),
+            ),
+          );
+      });
     }
   }
 
@@ -1074,69 +1150,93 @@ class BookshelfScreenState extends State<BookshelfScreen> with RouteAware {
           ],
         ),
         if (_filtersOpen)
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Wrap(
-              spacing: 12,
-              children: [
-                SizedBox(
-                  width: 180,
-                  child: DropdownButton<String>(
-                    isExpanded: true,
-                    value: _groupFilter,
-                    items: [
-                      const DropdownMenuItem(value: '', child: Text('全部分组')),
-                      const DropdownMenuItem(value: '-', child: Text('未分组')),
-                      for (final group in _library.snapshot.groups.entries)
-                        DropdownMenuItem(
-                          value: group.key,
-                          child: Text(
-                            group.value['name'],
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final isNarrow = constraints.maxWidth < 420;
+                final dropWidth = isNarrow
+                    ? (constraints.maxWidth - 12) / 2
+                    : 170.0;
+                return Align(
+                  alignment: Alignment.centerLeft,
+                  child: Wrap(
+                    spacing: 12,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      SizedBox(
+                        width: dropWidth,
+                        child: DropdownButton<String>(
+                          isExpanded: true,
+                          value: _groupFilter,
+                          items: [
+                            const DropdownMenuItem(
+                              value: '',
+                              child: Text('全部分组'),
+                            ),
+                            const DropdownMenuItem(
+                              value: '-',
+                              child: Text('未分组'),
+                            ),
+                            for (final group
+                                in _library.snapshot.groups.entries)
+                              DropdownMenuItem(
+                                value: group.key,
+                                child: Text(
+                                  group.value['name'],
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                          ],
+                          onChanged: (value) => setState(() {
+                            _groupFilter = value ?? '';
+                            _selectedBookIds.clear();
+                          }),
+                        ),
+                      ),
+                      SizedBox(
+                        width: dropWidth,
+                        child: DropdownButton<ReaderBookStatus>(
+                          isExpanded: true,
+                          value: _statusFilter,
+                          hint: const Text(
+                            '全部阅读状态',
                             overflow: TextOverflow.ellipsis,
                           ),
+                          items: [
+                            for (final status in ReaderBookStatus.values)
+                              DropdownMenuItem(
+                                value: status,
+                                child: Text(readerBookStatusLabels[status]!),
+                              ),
+                          ],
+                          onChanged: (value) => setState(() {
+                            _statusFilter = value;
+                            _selectedBookIds.clear();
+                          }),
                         ),
-                    ],
-                    onChanged: (value) => setState(() {
-                      _groupFilter = value ?? '';
-                      _selectedBookIds.clear();
-                    }),
-                  ),
-                ),
-                SizedBox(
-                  width: 150,
-                  child: DropdownButton<ReaderBookStatus>(
-                    isExpanded: true,
-                    value: _statusFilter,
-                    hint: const Text('全部阅读状态'),
-                    items: [
-                      for (final status in ReaderBookStatus.values)
-                        DropdownMenuItem(
-                          value: status,
-                          child: Text(readerBookStatusLabels[status]!),
+                      ),
+                      TextButton(
+                        onPressed: () => setState(() {
+                          _statusFilter = null;
+                          _groupFilter = '';
+                          _onlyUpdatedFilter = false;
+                          _query.clear();
+                          _selectedBookIds.clear();
+                        }),
+                        child: const Text('清除筛选'),
+                      ),
+                      TextButton(
+                        onPressed: () => _libraryDialog(
+                          _isSelectionMode ? _selectedBookIds : {},
                         ),
+                        child: Text(_isSelectionMode ? '设置所选书籍' : '管理分组'),
+                      ),
                     ],
-                    onChanged: (value) => setState(() {
-                      _statusFilter = value;
-                      _selectedBookIds.clear();
-                    }),
                   ),
-                ),
-                TextButton(
-                  onPressed: () => setState(() {
-                    _statusFilter = null;
-                    _groupFilter = '';
-                    _onlyUpdatedFilter = false;
-                    _query.clear();
-                    _selectedBookIds.clear();
-                  }),
-                  child: const Text('清除筛选'),
-                ),
-                TextButton(
-                  onPressed: () =>
-                      _libraryDialog(_isSelectionMode ? _selectedBookIds : {}),
-                  child: Text(_isSelectionMode ? '设置所选书籍' : '管理分组'),
-                ),
-              ],
+                );
+              },
             ),
           ),
         if (_currentSubTab == 0 && (_updatedBooksCount > 0 || _onlyUpdatedFilter))
@@ -1262,10 +1362,10 @@ class BookshelfScreenState extends State<BookshelfScreen> with RouteAware {
 
   Widget _buildPillTab(int index, String label, IconData icon) {
     final isSelected = _currentSubTab == index;
+    final unselectedColor = AppTheme.textSecondaryOf(context);
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: () {
-        debugPrint('TAPPED PILL $index');
         setState(() {
           _currentSubTab = index;
           _isSelectionMode = false;
@@ -1292,9 +1392,7 @@ class BookshelfScreenState extends State<BookshelfScreen> with RouteAware {
             Icon(
               icon,
               size: 16,
-              color: isSelected
-                  ? AppTheme.primaryColor
-                  : AppTheme.textSecondary,
+              color: isSelected ? AppTheme.primaryColor : unselectedColor,
             ),
             const SizedBox(width: 6),
             Flexible(
@@ -1305,9 +1403,7 @@ class BookshelfScreenState extends State<BookshelfScreen> with RouteAware {
                 style: TextStyle(
                   fontSize: 13,
                   fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-                  color: isSelected
-                      ? AppTheme.primaryColor
-                      : AppTheme.textSecondary,
+                  color: isSelected ? AppTheme.primaryColor : unselectedColor,
                 ),
               ),
             ),
@@ -1350,19 +1446,22 @@ class BookshelfScreenState extends State<BookshelfScreen> with RouteAware {
                 color: Colors.grey.shade400,
               ),
               const SizedBox(height: 16),
-              const Text(
+              Text(
                 '书架空空如也',
                 style: TextStyle(
                   fontSize: 18,
                   fontWeight: FontWeight.bold,
-                  color: AppTheme.textPrimary,
+                  color: AppTheme.textPrimaryOf(context),
                 ),
               ),
               const SizedBox(height: 8),
-              const Text(
+              Text(
                 '在主页或搜索中，点击卡片上的书签即可收藏到书架',
                 textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 13, color: AppTheme.textSecondary),
+                style: TextStyle(
+                  fontSize: 13,
+                  color: AppTheme.textSecondaryOf(context),
+                ),
               ),
               const SizedBox(height: 24),
               ElevatedButton.icon(
@@ -1569,9 +1668,9 @@ class BookshelfScreenState extends State<BookshelfScreen> with RouteAware {
                     const SizedBox(height: 4),
                     Text(
                       '作者: ${shelfBook.author}',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 12,
-                        color: AppTheme.textSecondary,
+                        color: AppTheme.textSecondaryOf(context),
                       ),
                       maxLines: 1,
                     ),
@@ -1582,9 +1681,9 @@ class BookshelfScreenState extends State<BookshelfScreen> with RouteAware {
                       ),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 11,
-                        color: AppTheme.textHint,
+                        color: AppTheme.textHintOf(context),
                       ),
                     ),
                     const SizedBox(height: 4),
@@ -1599,7 +1698,7 @@ class BookshelfScreenState extends State<BookshelfScreen> with RouteAware {
                               fontSize: 11,
                               color: shelfBook.lastReadChapterTitle != null
                                   ? AppTheme.primaryColor
-                                  : AppTheme.textHint,
+                                  : AppTheme.textHintOf(context),
                               fontWeight: shelfBook.lastReadChapterTitle != null
                                   ? FontWeight.w500
                                   : FontWeight.normal,
@@ -1610,9 +1709,9 @@ class BookshelfScreenState extends State<BookshelfScreen> with RouteAware {
                         ),
                         Text(
                           _formatTime(shelfBook.lastReadTime),
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 10,
-                            color: AppTheme.textHint,
+                            color: AppTheme.textHintOf(context),
                           ),
                         ),
                       ],
@@ -1940,9 +2039,9 @@ class BookshelfScreenState extends State<BookshelfScreen> with RouteAware {
                         height: authorHeight,
                         child: Text(
                           shelfBook.author,
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 11,
-                            color: AppTheme.textSecondary,
+                            color: AppTheme.textSecondaryOf(context),
                           ),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
@@ -1974,19 +2073,22 @@ class BookshelfScreenState extends State<BookshelfScreen> with RouteAware {
                 color: Colors.grey.shade400,
               ),
               const SizedBox(height: 16),
-              const Text(
+              Text(
                 '暂无已下载小说',
                 style: TextStyle(
                   fontSize: 18,
                   fontWeight: FontWeight.bold,
-                  color: AppTheme.textPrimary,
+                  color: AppTheme.textPrimaryOf(context),
                 ),
               ),
               const SizedBox(height: 8),
-              const Text(
+              Text(
                 '在书籍详情中下载的小说会直接保存在这里，离线也可快速阅读',
                 textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 13, color: AppTheme.textSecondary),
+                style: TextStyle(
+                  fontSize: 13,
+                  color: AppTheme.textSecondaryOf(context),
+                ),
               ),
               const SizedBox(height: 24),
               ElevatedButton.icon(
@@ -2133,9 +2235,9 @@ class BookshelfScreenState extends State<BookshelfScreen> with RouteAware {
                     const SizedBox(height: 4),
                     Text(
                       '作者: ${download.author}',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 12,
-                        color: AppTheme.textSecondary,
+                        color: AppTheme.textSecondaryOf(context),
                       ),
                       maxLines: 1,
                     ),
@@ -2163,9 +2265,9 @@ class BookshelfScreenState extends State<BookshelfScreen> with RouteAware {
                         const SizedBox(width: 8),
                         Text(
                           download.formattedFileSize,
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 11,
-                            color: AppTheme.textHint,
+                            color: AppTheme.textHintOf(context),
                           ),
                         ),
                       ],
@@ -2176,16 +2278,26 @@ class BookshelfScreenState extends State<BookshelfScreen> with RouteAware {
               trailing: !_isSelectionMode
                   ? ElevatedButton.icon(
                       onPressed: () => _readDownloadedBook(download),
-                      icon: const Icon(Icons.menu_book_rounded, size: 16),
-                      label: const Text('阅读', style: TextStyle(fontSize: 12)),
+                      icon: const Icon(Icons.menu_book_rounded, size: 15),
+                      label: const Text(
+                        '阅读',
+                        maxLines: 1,
+                        softWrap: false,
+                        style: TextStyle(fontSize: 12),
+                      ),
                       style: ElevatedButton.styleFrom(
                         backgroundColor: AppTheme.primaryColor,
                         foregroundColor: Colors.white,
+                        textStyle: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
                         padding: const EdgeInsets.symmetric(
                           horizontal: 12,
                           vertical: 6,
                         ),
                         minimumSize: const Size(0, 32),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(16),
                         ),
@@ -2385,9 +2497,9 @@ class BookshelfScreenState extends State<BookshelfScreen> with RouteAware {
                         height: authorHeight,
                         child: Text(
                           '${download.author} · ${download.formattedFileSize}',
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 10,
-                            color: AppTheme.textSecondary,
+                            color: AppTheme.textSecondaryOf(context),
                           ),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
@@ -2405,80 +2517,153 @@ class BookshelfScreenState extends State<BookshelfScreen> with RouteAware {
   }
 
   Widget _buildBatchBottomBar() {
+    final count = _selectedBookIds.length;
     final selectedFavorites = _books
         .where((b) => _selectedBookIds.contains(b.bookId))
         .toList();
     final allPinned =
         selectedFavorites.isNotEmpty &&
         selectedFavorites.every((b) => b.isPinned);
+
     return Container(
-      padding: EdgeInsets.fromLTRB(
-        16,
-        8,
-        16,
-        MediaQuery.of(context).padding.bottom + 8,
-      ),
+      key: const ValueKey('shelf-batch-bottom-bar'),
       decoration: BoxDecoration(
         color: AppTheme.surfaceOf(context),
-        border: AppTheme.isDark(context)
-            ? const Border(
-                top: BorderSide(color: AppTheme.darkDividerColor),
-              )
-            : null,
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.08),
-            blurRadius: 6,
-            offset: const Offset(0, -2),
-          ),
-        ],
+        border: Border(
+          top: BorderSide(color: AppTheme.dividerOf(context)),
+        ),
+        boxShadow: AppTheme.isDark(context)
+            ? null
+            : [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.06),
+                  blurRadius: 6,
+                  offset: const Offset(0, -2),
+                ),
+              ],
       ),
-      child: Row(
-        children: [
-          Text(
-            '已选 ${_selectedBookIds.length} 项',
-            style: TextStyle(
-              fontSize: 14,
-              color: AppTheme.textSecondaryOf(context),
-            ),
-          ),
-          const Spacer(),
-          if (_currentSubTab == 0)
-            TextButton.icon(
-              onPressed: _selectedBookIds.isEmpty ? null : _togglePinSelected,
-              icon: Icon(
-                allPinned ? Icons.push_pin_outlined : Icons.push_pin,
-                size: 16,
-              ),
-              label: Text(allPinned ? '取消置顶' : '置顶'),
-            ),
-          TextButton(
-            onPressed: () {
-              setState(() {
-                _isSelectionMode = false;
-                _selectedBookIds.clear();
-              });
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final ultraCompact = constraints.maxWidth < 340;
+              final deleteLabel = _currentSubTab == 1
+                  ? (ultraCompact ? '删除($count)' : '删除下载 ($count)')
+                  : (ultraCompact ? '移出($count)' : '移出书架 ($count)');
+              final pinLabel = allPinned
+                  ? (ultraCompact ? '取消' : '取消置顶')
+                  : '置顶';
+
+              return Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      ultraCompact ? '已选 $count' : '已选 $count 项',
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: AppTheme.textSecondaryOf(context),
+                      ),
+                    ),
+                  ),
+                  if (_currentSubTab == 0) ...[
+                    TextButton.icon(
+                      key: const ValueKey('shelf-batch-pin-btn'),
+                      onPressed: count == 0 ? null : _togglePinSelected,
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 6,
+                        ),
+                        minimumSize: const Size(0, 36),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        visualDensity: VisualDensity.compact,
+                        textStyle: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                      icon: Icon(
+                        allPinned ? Icons.push_pin_outlined : Icons.push_pin,
+                        size: 15,
+                      ),
+                      label: Text(
+                        pinLabel,
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                  ],
+                  TextButton(
+                    key: const ValueKey('shelf-batch-cancel-btn'),
+                    onPressed: () {
+                      setState(() {
+                        _isSelectionMode = false;
+                        _selectedBookIds.clear();
+                      });
+                    },
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 6,
+                      ),
+                      minimumSize: const Size(0, 36),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      visualDensity: VisualDensity.compact,
+                      textStyle: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    child: const Text(
+                      '取消',
+                      maxLines: 1,
+                      softWrap: false,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  FilledButton.icon(
+                    key: const ValueKey('shelf-batch-delete-btn'),
+                    onPressed: count == 0 ? null : _deleteSelected,
+                    icon: const Icon(Icons.delete_outline, size: 16),
+                    label: Text(
+                      deleteLabel,
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: Colors.red,
+                      foregroundColor: Colors.white,
+                      disabledBackgroundColor: Colors.red.withValues(alpha: 0.35),
+                      disabledForegroundColor: Colors.white70,
+                      textStyle: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                      padding: EdgeInsets.symmetric(
+                        horizontal: ultraCompact ? 10 : 12,
+                        vertical: 8,
+                      ),
+                      minimumSize: const Size(0, 36),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(18),
+                      ),
+                    ),
+                  ),
+                ],
+              );
             },
-            child: const Text('取消'),
           ),
-          const SizedBox(width: 8),
-          ElevatedButton.icon(
-            onPressed: _selectedBookIds.isEmpty ? null : _deleteSelected,
-            icon: const Icon(Icons.delete_outline, size: 18),
-            label: Text(
-              _currentSubTab == 1
-                  ? '删除下载 (${_selectedBookIds.length})'
-                  : '移出书架 (${_selectedBookIds.length})',
-            ),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.red,
-              foregroundColor: Colors.white,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(20),
-              ),
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }

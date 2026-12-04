@@ -19,6 +19,7 @@ import '../../services/app_storage.dart';
 import '../../services/bookmark_service.dart';
 import '../../services/bookshelf_service.dart';
 import '../../services/external_reader_fonts.dart';
+import '../../services/history_service.dart';
 import '../../services/reader_backup_service.dart';
 import '../../services/reader_library_service.dart';
 import '../../services/reader_position_service.dart';
@@ -30,6 +31,7 @@ import '../../services/tts_service.dart';
 import '../models/webdav_config.dart';
 import 'webdav_client.dart';
 import 'webdav_crypto.dart';
+import 'webdav_tombstone_store.dart';
 
 /// 普通 AI 朗读配置的快照对象（含真实 API Key，仅用于同步封装与安全写回）
 class NormalTtsConfigSnapshot {
@@ -421,12 +423,16 @@ class WebDavSyncService extends ChangeNotifier {
       return null;
     }
 
-    // 先比对本地阅读数据与角色档案哈希：若自上次同步后无任何改动，零网络请求直接跳过
+    // 先比对本地阅读数据（含删除墓碑）与角色档案哈希：若自上次同步后无任何改动，零网络请求直接跳过
     final localPrefs = _config.syncReadingData
         ? await _readLocalReadingPreferences()
         : const <String, Object>{};
-    final localReadingHash =
-        _config.syncReadingData ? _readingPrefsHash(localPrefs) : '';
+    final localTombstones = _config.syncReadingData
+        ? await WebDavTombstoneStore.read()
+        : const WebDavTombstoneSnapshot();
+    final localReadingHash = _config.syncReadingData
+        ? _readingStateHash(localPrefs, localTombstones)
+        : '';
     final localProfiles = _config.syncImmersiveProfiles
         ? await _effectiveProfilesBridge.exportAll()
         : const <String, Map<String, dynamic>>{};
@@ -595,6 +601,16 @@ class WebDavSyncService extends ChangeNotifier {
       if (!lightweightOnly && _config.syncOfflineBooks) {
         _setProgress('正在比对离线书籍...');
         final localBooks = await scanLocalOfflineBooks();
+        final tombSnapshot = await WebDavTombstoneStore.read();
+        final deletedRemoteOffline = mode == WebDavSyncMode.pullFromRemote
+            ? Map<String, DateTime>.from(index.deletedOfflineBooks)
+            : WebDavTombstoneStore.mergeTimeMaps(
+                tombSnapshot.remoteOffline,
+                index.deletedOfflineBooks,
+              );
+        final nextEvictedLocal = Map<String, DateTime>.from(
+          tombSnapshot.localOfflineEvicted,
+        );
         final remoteBooks = Map<String, WebDavOfflineBookMeta>.from(
           index.offlineBooks,
         );
@@ -637,10 +653,25 @@ class WebDavSyncService extends ChangeNotifier {
             try {
               await client.delete('${WebDavConfig.booksSubFolder}/$bookId.zip');
               remoteBooks.remove(bookId);
+              deletedRemoteOffline[bookId] = now;
               deletedRemoteBooks.add(bookId);
             } catch (e) {
               warnings.add('清理云端离线书《$label》失败：$e');
             }
+            continue;
+          }
+
+          // 双向模式下，若某本远端离线书已被标记云端删除且远端时间戳未更新，清理远端残留并不再下载
+          final remoteDelAt = deletedRemoteOffline[bookId];
+          if (mode == WebDavSyncMode.bidirectional &&
+              remote != null &&
+              remoteDelAt != null &&
+              !remote.updatedAt.isAfter(remoteDelAt)) {
+            try {
+              await client.delete('${WebDavConfig.booksSubFolder}/$bookId.zip');
+              remoteBooks.remove(bookId);
+              deletedRemoteBooks.add(bookId);
+            } catch (_) {}
             continue;
           }
 
@@ -649,11 +680,18 @@ class WebDavSyncService extends ChangeNotifier {
               local != null &&
                   (remote == null || remote.contentHash != local.contentHash),
             WebDavSyncMode.pullFromRemote => false,
-            WebDavSyncMode.bidirectional =>
-              local != null &&
-                  (remote == null ||
-                      (remote.contentHash != local.contentHash &&
-                          local.updatedAt.isAfter(remote.updatedAt))),
+            WebDavSyncMode.bidirectional => () {
+              if (local == null) return false;
+              if (remote == null) {
+                // 若此前用户明确从云端删除过该离线书且本地文件未发生新改动，不自动重新上传
+                if (remoteDelAt != null && !local.updatedAt.isAfter(remoteDelAt)) {
+                  return false;
+                }
+                return true;
+              }
+              return remote.contentHash != local.contentHash &&
+                  local.updatedAt.isAfter(remote.updatedAt);
+            }(),
           };
 
           final shouldDownload = switch (mode) {
@@ -661,11 +699,23 @@ class WebDavSyncService extends ChangeNotifier {
               remote != null &&
                   (local == null || local.contentHash != remote.contentHash),
             WebDavSyncMode.pushToRemote => false,
-            WebDavSyncMode.bidirectional =>
-              remote != null &&
-                  (local == null ||
-                      (local.contentHash != remote.contentHash &&
-                          remote.updatedAt.isAfter(local.updatedAt))),
+            WebDavSyncMode.bidirectional => () {
+              if (remote == null) return false;
+              if (local == null) {
+                // 若本机已将该书移出书架或主动清理过本机离线缓存，双向同步绝不自动拉回复活
+                final shelfDelAt = tombSnapshot.bookshelf[bookId];
+                final evictAt = nextEvictedLocal[bookId];
+                if (shelfDelAt != null && !remote.updatedAt.isAfter(shelfDelAt)) {
+                  return false;
+                }
+                if (evictAt != null && !remote.updatedAt.isAfter(evictAt)) {
+                  return false;
+                }
+                return true;
+              }
+              return local.contentHash != remote.contentHash &&
+                  remote.updatedAt.isAfter(local.updatedAt);
+            }(),
           };
 
           if (shouldUpload && local != null) {
@@ -676,6 +726,7 @@ class WebDavSyncService extends ChangeNotifier {
                 meta: local,
               );
               remoteBooks[bookId] = uploaded;
+              deletedRemoteOffline.remove(bookId);
               uploadedBooks.add(bookId);
             } catch (e) {
               warnings.add('上传离线书《${local.bookName}》失败：$e');
@@ -689,6 +740,7 @@ class WebDavSyncService extends ChangeNotifier {
                 remoteMeta: remote,
               );
               if (ok) {
+                nextEvictedLocal.remove(bookId);
                 downloadedBooks.add(bookId);
               } else {
                 warnings.add('云端离线书《${remote.bookName}》文件缺失');
@@ -696,10 +748,31 @@ class WebDavSyncService extends ChangeNotifier {
             } catch (e) {
               warnings.add('下载离线书《${remote.bookName}》失败：$e');
             }
+          } else if (mode == WebDavSyncMode.pushToRemote && local != null) {
+            deletedRemoteOffline.remove(bookId);
           }
         }
 
-        index = index.copyWith(offlineBooks: remoteBooks);
+        final latestTomb = await WebDavTombstoneStore.read();
+        final nextShelfTomb = Map<String, DateTime>.from(latestTomb.bookshelf);
+        if (mode == WebDavSyncMode.pullFromRemote) {
+          for (final id in downloadedBooks) {
+            nextShelfTomb.remove(id);
+          }
+        }
+        await WebDavTombstoneStore.saveSnapshot(
+          latestTomb.copyWith(
+            bookshelf: nextShelfTomb,
+            remoteOffline: deletedRemoteOffline,
+            localOfflineEvicted: nextEvictedLocal,
+          ),
+          now: now,
+        );
+
+        index = index.copyWith(
+          offlineBooks: remoteBooks,
+          deletedOfflineBooks: deletedRemoteOffline,
+        );
       }
 
       // 5. 原子写回最新 sync_index.json（遇并发冲突重合并最新索引后重试；强制覆盖模式保留本地删除结果）
@@ -717,11 +790,21 @@ class WebDavSyncService extends ChangeNotifier {
         final latest = await client.getJsonWithEtag(_syncIndexPath);
         if (latest.data != null && mode != WebDavSyncMode.pushToRemote) {
           final remoteLatest = WebDavSyncIndex.fromJson(latest.data!);
+          final mergedDeleted = WebDavTombstoneStore.mergeTimeMaps(
+            remoteLatest.deletedOfflineBooks,
+            index.deletedOfflineBooks,
+          );
           final mergedBooks = <String, WebDavOfflineBookMeta>{
             ...remoteLatest.offlineBooks,
             ...index.offlineBooks,
-          };
-          index = index.copyWith(offlineBooks: mergedBooks);
+          }..removeWhere((id, meta) {
+            final delAt = mergedDeleted[id];
+            return delAt != null && !meta.updatedAt.isAfter(delAt);
+          });
+          index = index.copyWith(
+            offlineBooks: mergedBooks,
+            deletedOfflineBooks: mergedDeleted,
+          );
         }
         await client.putJsonAtomic(
           _syncIndexPath,
@@ -1104,6 +1187,23 @@ class WebDavSyncService extends ChangeNotifier {
         .toString();
   }
 
+  String _readingStateHash(
+    Map<String, Object> data,
+    WebDavTombstoneSnapshot tombstones,
+  ) {
+    final keys = data.keys.toList()..sort();
+    return sha256
+        .convert(
+          utf8.encode(
+            jsonEncode({
+              'preferences': {for (final k in keys) k: data[k]},
+              'tombstones': tombstones.toReadingSyncJson(),
+            }),
+          ),
+        )
+        .toString();
+  }
+
   /// 双向合并阅读元数据（含书架、阅读历史、书签、笔记、精准位置与章节进度）
   static Map<String, Object> mergeReadingPreferences(
     Map<String, Object> current,
@@ -1211,7 +1311,8 @@ class WebDavSyncService extends ChangeNotifier {
   }) async {
     for (var attempt = 0; attempt < 2; attempt++) {
       final localPrefs = await _readLocalReadingPreferences();
-      final localHash = _readingPrefsHash(localPrefs);
+      final localTomb = await WebDavTombstoneStore.read();
+      final localHash = _readingStateHash(localPrefs, localTomb);
 
       if (mode == WebDavSyncMode.pushToRemote) {
         await client.putJsonAtomic(_readingDataPath, {
@@ -1220,6 +1321,7 @@ class WebDavSyncService extends ChangeNotifier {
           'updated_at': now.toUtc().toIso8601String(),
           'device_id': config.deviceId,
           'preferences': localPrefs,
+          'tombstones': localTomb.toReadingSyncJson(),
         });
         return _ModuleSyncResult(
           action: '已上传',
@@ -1248,6 +1350,7 @@ class WebDavSyncService extends ChangeNotifier {
           'updated_at': now.toUtc().toIso8601String(),
           'device_id': config.deviceId,
           'preferences': localPrefs,
+          'tombstones': localTomb.toReadingSyncJson(),
         });
         return _ModuleSyncResult(
           action: '已上传',
@@ -1260,14 +1363,25 @@ class WebDavSyncService extends ChangeNotifier {
       }
 
       final remotePrefs = _parseRemotePreferences(remoteJson);
-      final remoteHash = _readingPrefsHash(remotePrefs);
+      final remoteTomb = WebDavTombstoneSnapshot.fromReadingSyncJson(
+        remoteJson['tombstones'],
+      );
+      final remoteHash = _readingStateHash(remotePrefs, remoteTomb);
 
       if (mode == WebDavSyncMode.pullFromRemote) {
         await _writeLocalReadingPreferences(remotePrefs, replaceAll: true);
+        final restoredTomb = localTomb.copyWith(
+          bookshelf: remoteTomb.bookshelf,
+          readingHistory: remoteTomb.readingHistory,
+          annotations: remoteTomb.annotations,
+          localOfflineEvicted: const {},
+        );
+        await WebDavTombstoneStore.saveSnapshot(restoredTomb, now: now);
+        final appliedHash = _readingStateHash(remotePrefs, restoredTomb);
         return _ModuleSyncResult(
           action: '已从云端恢复',
-          finalHash: remoteHash,
-          index: index.copyWith(readingDataHash: remoteHash),
+          finalHash: appliedHash,
+          index: index.copyWith(readingDataHash: appliedHash),
         );
       }
 
@@ -1279,16 +1393,37 @@ class WebDavSyncService extends ChangeNotifier {
         );
       }
 
-      // 双向智能合并：保留两端书架书籍信息、阅读历史、书签笔记及较新阅读进度
-      final merged = mergeReadingPreferences(localPrefs, remotePrefs);
-      final mergedHash = _readingPrefsHash(merged);
+      // 双向智能合并：保留两端书架书籍信息、阅读历史、书签笔记及较新阅读进度，并严格按删除墓碑过滤已删除记录
+      final rawMerged = mergeReadingPreferences(localPrefs, remotePrefs);
+      final applied = WebDavTombstoneStore.applyReadingTombstones(
+        mergedPreferences: rawMerged,
+        localBookshelfTombstones: localTomb.bookshelf,
+        remoteBookshelfTombstones: remoteTomb.bookshelf,
+        localHistoryTombstones: localTomb.readingHistory,
+        remoteHistoryTombstones: remoteTomb.readingHistory,
+        localAnnotations: localTomb.annotations,
+        remoteAnnotations: remoteTomb.annotations,
+      );
+      final merged = applied.preferences;
+      final mergedTomb = localTomb.copyWith(
+        bookshelf: applied.bookshelfTombstones,
+        readingHistory: applied.historyTombstones,
+        annotations: applied.annotationTombstones,
+      );
+      final mergedHash = _readingStateHash(merged, mergedTomb);
 
       var updatedLocal = false;
       var updatedRemote = false;
 
-      if (mergedHash != localHash) {
+      if (_readingPrefsHash(merged) != _readingPrefsHash(localPrefs)) {
         await _writeLocalReadingPreferences(merged, replaceAll: false);
         updatedLocal = true;
+      }
+      if (_canonicalHash(mergedTomb.toReadingSyncJson()) !=
+          _canonicalHash(localTomb.toReadingSyncJson())) {
+        await WebDavTombstoneStore.saveSnapshot(mergedTomb, now: now);
+      } else {
+        await WebDavTombstoneStore.saveSnapshot(mergedTomb, now: now);
       }
       if (mergedHash != remoteHash) {
         try {
@@ -1300,6 +1435,7 @@ class WebDavSyncService extends ChangeNotifier {
               'updated_at': now.toUtc().toIso8601String(),
               'device_id': config.deviceId,
               'preferences': merged,
+              'tombstones': mergedTomb.toReadingSyncJson(),
             },
             expectedEtag: remoteEtag,
           );
@@ -1647,10 +1783,11 @@ class WebDavSyncService extends ChangeNotifier {
     return map;
   }
 
-  /// 获取本地与云端全部离线书籍的比对列表（供 UI 展示与单本上传/下载）
+  /// 获取本地与云端全部离线书籍的比对列表（结合 sync_index.json 与远端 books/ 实际目录核验）
   Future<List<WebDavOfflineBookItem>> listOfflineBooksStatus() async {
     await initialize();
     final localMap = await scanLocalOfflineBooks();
+    final knownBooks = await _collectBookMetadataLookup();
     Map<String, WebDavOfflineBookMeta> remoteMap = {};
 
     if (_config.hasCredentials) {
@@ -1658,7 +1795,46 @@ class WebDavSyncService extends ChangeNotifier {
       try {
         final rawIndex = await client.getJson(_syncIndexPath);
         if (rawIndex != null) {
-          remoteMap = WebDavSyncIndex.fromJson(rawIndex).offlineBooks;
+          remoteMap = Map<String, WebDavOfflineBookMeta>.from(
+            WebDavSyncIndex.fromJson(rawIndex).offlineBooks,
+          );
+        }
+        try {
+          final entries = await client.listDirectory(WebDavConfig.booksSubFolder);
+          final actualZipById = <String, WebDavRemoteEntry>{};
+          for (final entry in entries) {
+            if (entry.isDirectory) continue;
+            final lower = entry.name.toLowerCase();
+            if (!lower.endsWith('.zip')) continue;
+            final id = entry.name.substring(0, entry.name.length - 4);
+            if (_bookIdPattern.hasMatch(id)) {
+              actualZipById[id] = entry;
+            }
+          }
+          // 剔除索引中残留但远端 zip 实际已被删除的幽灵条目
+          remoteMap.removeWhere((id, _) => !actualZipById.containsKey(id));
+          // 补齐远端存在但未登记在 sync_index.json 中的孤儿离线归档，确保用户可见且可删除
+          for (final entry in actualZipById.entries) {
+            if (remoteMap.containsKey(entry.key)) continue;
+            final known = knownBooks[entry.key];
+            remoteMap[entry.key] = WebDavOfflineBookMeta(
+              bookId: entry.key,
+              bookName: known?.bookName ?? '云端离线书 ${entry.key}',
+              author:
+                  known?.author ??
+                  (entry.key.startsWith('local_') ? '本地导入' : '未知作者'),
+              thumbUrl: known?.thumbUrl,
+              isLocalImport: entry.key.startsWith('local_'),
+              chapterCount: 0,
+              totalBytes: entry.value.contentLength,
+              contentHash: entry.value.etag ?? 'orphan_${entry.value.contentLength}',
+              updatedAt:
+                  entry.value.lastModified?.toUtc() ??
+                  DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+            );
+          }
+        } catch (_) {
+          // 部分服务端不支持 PROPFIND 列目录时回退使用 sync_index.json
         }
       } finally {
         client.close();
@@ -1696,7 +1872,7 @@ class WebDavSyncService extends ChangeNotifier {
     return items;
   }
 
-  /// 单本上传指定离线书籍到 WebDAV
+  /// 单本上传指定离线书籍到 WebDAV（清除该书的云端删除墓碑）
   Future<WebDavOfflineBookMeta> uploadOfflineBook(String bookId) async {
     await initialize();
     if (!_bookIdPattern.hasMatch(bookId)) {
@@ -1718,6 +1894,7 @@ class WebDavSyncService extends ChangeNotifier {
         meta: meta,
       );
       final now = _clock().toUtc();
+      await WebDavTombstoneStore.clearRemoteOfflineDeleted([bookId]);
       final indexResp = await client.getJsonWithEtag(_syncIndexPath);
       final rawIndex = indexResp.data;
       final index = rawIndex == null
@@ -1726,6 +1903,9 @@ class WebDavSyncService extends ChangeNotifier {
       final updatedBooks = Map<String, WebDavOfflineBookMeta>.from(
         index.offlineBooks,
       )..[bookId] = uploaded;
+      final updatedDeleted = Map<String, DateTime>.from(
+        index.deletedOfflineBooks,
+      )..remove(bookId);
       await client.putJsonAtomic(
         _syncIndexPath,
         index
@@ -1733,6 +1913,7 @@ class WebDavSyncService extends ChangeNotifier {
               updatedAt: now,
               updatedByDeviceId: _config.deviceId,
               offlineBooks: updatedBooks,
+              deletedOfflineBooks: updatedDeleted,
             )
             .toJson(),
         expectedEtag: indexResp.etag,
@@ -1744,41 +1925,132 @@ class WebDavSyncService extends ChangeNotifier {
   }
 
   /// 单本从 WebDAV 云端彻底删除指定离线书籍归档与索引记录
-  Future<void> deleteRemoteOfflineBook(String bookId) async {
+  Future<void> deleteRemoteOfflineBook(
+    String bookId, {
+    bool removeFromCloudShelf = false,
+  }) {
+    return deleteRemoteBooks(
+      [bookId],
+      removeFromCloudShelf: removeFromCloudShelf,
+    );
+  }
+
+  /// 批量从 WebDAV 云端彻底删除指定离线书籍归档、更新索引墓碑，并可选同步从云端书架移除
+  Future<void> deleteRemoteBooks(
+    List<String> bookIds, {
+    bool deleteRemoteArchives = true,
+    bool removeFromCloudShelf = false,
+  }) async {
     await initialize();
-    if (!_bookIdPattern.hasMatch(bookId)) {
-      throw const FormatException('书籍 ID 不合法');
+    final validIds = bookIds.toSet().toList();
+    if (validIds.isEmpty || (!deleteRemoteArchives && !removeFromCloudShelf)) {
+      return;
+    }
+    for (final id in validIds) {
+      if (!_bookIdPattern.hasMatch(id)) {
+        throw const FormatException('书籍 ID 不合法');
+      }
     }
     if (!_config.hasCredentials) {
       throw const WebDavException('请先填写并保存 WebDAV 账号配置');
     }
+    final now = _clock().toUtc();
+    if (deleteRemoteArchives) {
+      await WebDavTombstoneStore.recordRemoteOfflineDeleted(validIds, at: now);
+    }
+    if (removeFromCloudShelf) {
+      await WebDavTombstoneStore.recordBookshelfRemoved(validIds, at: now);
+    }
+
     final client = _clientFactory(_config);
     try {
-      await client.delete('${WebDavConfig.booksSubFolder}/$bookId.zip');
-      for (var attempt = 0; attempt < 2; attempt++) {
-        final indexResp = await client.getJsonWithEtag(_syncIndexPath);
-        final rawIndex = indexResp.data;
-        if (rawIndex == null) return;
-        final index = WebDavSyncIndex.fromJson(rawIndex);
-        if (!index.offlineBooks.containsKey(bookId)) return;
-        final updatedBooks = Map<String, WebDavOfflineBookMeta>.from(
-          index.offlineBooks,
-        )..remove(bookId);
-        try {
-          await client.putJsonAtomic(
-            _syncIndexPath,
-            index
-                .copyWith(
-                  updatedAt: _clock().toUtc(),
-                  updatedByDeviceId: _config.deviceId,
-                  offlineBooks: updatedBooks,
-                )
-                .toJson(),
-            expectedEtag: indexResp.etag,
+      if (deleteRemoteArchives) {
+        for (final bookId in validIds) {
+          await client.delete('${WebDavConfig.booksSubFolder}/$bookId.zip');
+        }
+
+        // 更新远端 sync_index.json（移除离线条目并写入云端删除墓碑，防止其他设备自动重传）
+        for (var attempt = 0; attempt < 2; attempt++) {
+          final indexResp = await client.getJsonWithEtag(_syncIndexPath);
+          final rawIndex = indexResp.data;
+          if (rawIndex == null) break;
+          final index = WebDavSyncIndex.fromJson(rawIndex);
+          final updatedBooks = Map<String, WebDavOfflineBookMeta>.from(
+            index.offlineBooks,
+          )..removeWhere((id, _) => validIds.contains(id));
+          final updatedDeleted = Map<String, DateTime>.from(
+            index.deletedOfflineBooks,
           );
-          return;
-        } on WebDavPreconditionFailedException {
-          if (attempt == 1) rethrow;
+          for (final id in validIds) {
+            updatedDeleted[id] = now;
+          }
+          try {
+            await client.putJsonAtomic(
+              _syncIndexPath,
+              index
+                  .copyWith(
+                    updatedAt: now,
+                    updatedByDeviceId: _config.deviceId,
+                    offlineBooks: updatedBooks,
+                    deletedOfflineBooks: updatedDeleted,
+                  )
+                  .toJson(),
+              expectedEtag: indexResp.etag,
+            );
+            break;
+          } on WebDavPreconditionFailedException {
+            if (attempt == 1) rethrow;
+          }
+        }
+      }
+
+      // 若请求同时从云端书架移除，一并原子更新远端 reading_data.json
+      if (removeFromCloudShelf) {
+        final idSet = validIds.toSet();
+        for (var attempt = 0; attempt < 2; attempt++) {
+          final rdResp = await client.getJsonWithEtag(_readingDataPath);
+          final remoteJson = rdResp.data;
+          if (remoteJson == null) break;
+          final remotePrefs = _parseRemotePreferences(remoteJson);
+          final remoteTomb = WebDavTombstoneSnapshot.fromReadingSyncJson(
+            remoteJson['tombstones'],
+          );
+          final nextShelfTomb = Map<String, DateTime>.from(
+            remoteTomb.bookshelf,
+          );
+          for (final id in idSet) {
+            nextShelfTomb[id] = now;
+          }
+          final rawShelf = remotePrefs['bookshelf_books_v1'];
+          if (rawShelf is String && rawShelf.isNotEmpty) {
+            try {
+              final kept = (jsonDecode(rawShelf) as List)
+                  .whereType<Map>()
+                  .map(Map<String, dynamic>.from)
+                  .where((m) => !idSet.contains(m['book_id']?.toString()))
+                  .toList();
+              remotePrefs['bookshelf_books_v1'] = jsonEncode(kept);
+            } catch (_) {}
+          }
+          final updatedTomb = remoteTomb.copyWith(bookshelf: nextShelfTomb);
+          final newHash = _readingStateHash(remotePrefs, updatedTomb);
+          try {
+            await client.putJsonAtomic(
+              _readingDataPath,
+              {
+                'version': 1,
+                'hash': newHash,
+                'updated_at': now.toIso8601String(),
+                'device_id': _config.deviceId,
+                'preferences': remotePrefs,
+                'tombstones': updatedTomb.toReadingSyncJson(),
+              },
+              expectedEtag: rdResp.etag,
+            );
+            break;
+          } on WebDavPreconditionFailedException {
+            if (attempt == 1) rethrow;
+          }
         }
       }
     } finally {
@@ -1786,10 +2058,20 @@ class WebDavSyncService extends ChangeNotifier {
     }
   }
 
-  /// 删除指定书籍的本地离线目录（仅清理 `<documents>/offline_books/<bookId>/`）
-  Future<bool> deleteLocalOfflineBook(String bookId) async {
+  /// 删除指定书籍的本地离线目录（清理 `<documents>/offline_books/<bookId>/`、登记本地抑制标记并同步清理下载记录）
+  Future<bool> deleteLocalOfflineBook(
+    String bookId, {
+    bool removeDownloadRecord = true,
+  }) async {
     if (!_bookIdPattern.hasMatch(bookId)) {
       throw const FormatException('书籍 ID 不合法');
+    }
+    await WebDavTombstoneStore.recordLocalOfflineEvicted(
+      [bookId],
+      at: _clock(),
+    );
+    if (_notifyAppServices && removeDownloadRecord) {
+      await HistoryService().deleteHistory(bookId);
     }
     final base = await _documents();
     final target = Directory(p.join(base.path, 'offline_books', bookId));
@@ -1798,7 +2080,7 @@ class WebDavSyncService extends ChangeNotifier {
     return true;
   }
 
-  /// 单本从 WebDAV 下载并恢复指定离线书籍
+  /// 单本从 WebDAV 下载并恢复指定离线书籍（同时解除该书的删除/清理抑制标记）
   Future<void> downloadOfflineBook(String bookId) async {
     await initialize();
     if (!_bookIdPattern.hasMatch(bookId)) {
@@ -1821,6 +2103,7 @@ class WebDavSyncService extends ChangeNotifier {
       if (!ok) {
         throw const WebDavException('云端未找到该离线书籍归档');
       }
+      await WebDavTombstoneStore.clearBookshelfRemoved([bookId]);
     } finally {
       client.close();
     }
@@ -2045,6 +2328,7 @@ class WebDavSyncService extends ChangeNotifier {
     }
 
     if (newBook != null) {
+      newBook['updated_at'] = _clock().toUtc().toIso8601String();
       list.insert(0, newBook);
       await prefs.setString('bookshelf_books_v1', jsonEncode(list));
       if (_notifyAppServices) {

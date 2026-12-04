@@ -12,7 +12,14 @@ void showReaderUndo(
   messenger.hideCurrentSnackBar();
   messenger.showSnackBar(
     SnackBar(
-      content: Text(message),
+      content: Text(
+        message,
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+      ),
+      behavior: SnackBarBehavior.floating,
+      margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       duration: const Duration(seconds: 5),
       persist: false,
       showCloseIcon: true,

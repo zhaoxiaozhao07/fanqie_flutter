@@ -411,7 +411,7 @@ class WebDavClient {
     );
   }
 
-  /// 远端原子 MOVE（支持 Overwrite 覆盖）
+  /// 远端原子 MOVE（支持 Overwrite 覆盖；若服务端或反向代理不支持 MOVE 则返回 false 以便降级）
   Future<bool> move(
     String fromRelative,
     String toRelative, {
@@ -427,23 +427,21 @@ class WebDavClient {
         'Overwrite': overwrite ? 'T' : 'F',
       },
     );
-    if (resp.statusCode == 405 || resp.statusCode == 501) {
-      return false;
-    }
     if (resp.statusCode == 412) {
       throw const WebDavPreconditionFailedException('远端目标已变更，原子移动被拒绝');
     }
-    if (resp.statusCode == 401 || resp.statusCode == 403) {
+    if (resp.statusCode == 401) {
       throw WebDavException('WebDAV 鉴权失败，请检查账号密码', statusCode: resp.statusCode);
     }
     if (resp.statusCode < 200 || resp.statusCode >= 300) {
-      throw WebDavException('远端原子移动失败', statusCode: resp.statusCode);
+      // 反代未重写 Destination scheme 或网盘禁止 MOVE 覆盖时（400/403/405/409/501/502），交由上层回退直写
+      return false;
     }
     return true;
   }
 
   /// 原子写入 JSON：先执行 ETag 乐观锁核验，再先 PUT 临时文件后 MOVE 覆盖目标；
-  /// 若服务端不支持 MOVE 则自动降级为带 If-Match 的直接 PUT。
+  /// 若服务端或反代不支持临时文件/MOVE，自动降级为带乐观锁复核的直接 PUT。
   Future<String?> putJsonAtomic(
     String relativePath,
     Map<String, dynamic> data, {
@@ -464,26 +462,54 @@ class WebDavClient {
 
     final bytes = utf8.encode(jsonEncode(data));
     final tmpPath = '$relativePath.tmp.${DateTime.now().microsecondsSinceEpoch}';
+    var tmpUploaded = false;
     try {
-      await putBytes(
-        tmpPath,
-        bytes,
-        contentType: 'application/json; charset=utf-8',
-      );
-      final moved = await move(tmpPath, relativePath, overwrite: true);
-      if (moved) {
-        return await headEtag(relativePath);
+      try {
+        await putBytes(
+          tmpPath,
+          bytes,
+          contentType: 'application/json; charset=utf-8',
+        );
+        tmpUploaded = true;
+      } on WebDavException catch (e) {
+        if (e.statusCode == 401 || e.statusCode == 412) rethrow;
+        // 部分网盘禁止上传未知临时后缀文件，直接走回退直写
       }
-      // 服务端不支持 MOVE，清理临时文件后回退为带 If-Match 直接 PUT
-      await delete(tmpPath).catchError((_) {});
-      return await putBytes(
-        relativePath,
-        bytes,
-        contentType: 'application/json; charset=utf-8',
-        ifMatchEtag: normExpected,
-      );
+
+      if (tmpUploaded) {
+        final moved = await move(tmpPath, relativePath, overwrite: true);
+        if (moved) {
+          return await headEtag(relativePath);
+        }
+        await delete(tmpPath).catchError((_) {});
+        tmpUploaded = false;
+      }
+
+      // 回退为直接 PUT；兼容 Nginx/Apache 弱 ETag 在 If-Match 强比较下误报 412 的情况
+      try {
+        return await putBytes(
+          relativePath,
+          bytes,
+          contentType: 'application/json; charset=utf-8',
+          ifMatchEtag: normExpected,
+        );
+      } on WebDavPreconditionFailedException {
+        if (normExpected != null) {
+          final latestEtag = await headEtag(relativePath);
+          if (latestEtag == null || latestEtag == normExpected) {
+            return await putBytes(
+              relativePath,
+              bytes,
+              contentType: 'application/json; charset=utf-8',
+            );
+          }
+        }
+        rethrow;
+      }
     } catch (e) {
-      await delete(tmpPath).catchError((_) {});
+      if (tmpUploaded) {
+        await delete(tmpPath).catchError((_) {});
+      }
       rethrow;
     }
   }
@@ -615,13 +641,17 @@ class WebDavClient {
     throw const WebDavException('下载远端文件时重定向次数过多');
   }
 
-  /// 删除远端文件或目录（404 视为已删除）
+  /// 删除远端文件或目录（404 / 410 或父目录缺失导致的 409 均视为已删除）
   Future<void> delete(String relativePath) async {
     final uri = buildAppUri(relativePath);
     final resp = await _sendRaw('DELETE', uri);
-    if (resp.statusCode == 404) return;
+    if (resp.statusCode == 404 || resp.statusCode == 410) return;
     if (resp.statusCode == 401 || resp.statusCode == 403) {
       throw WebDavException('WebDAV 鉴权失败，请检查账号密码', statusCode: resp.statusCode);
+    }
+    if (resp.statusCode == 409) {
+      final stillExists = await headEtag(relativePath);
+      if (stillExists == null) return;
     }
     if (resp.statusCode < 200 || resp.statusCode >= 300) {
       throw WebDavException('删除远端文件失败', statusCode: resp.statusCode);

@@ -166,13 +166,23 @@ class _ReaderBackupDialogState extends State<ReaderBackupDialog> {
               const Text('备份包含书架、进度、偏好、书签和笔记，不包含语音密钥。文件可能含私人阅读信息，请妥善保管。'),
               const SizedBox(height: 8),
               OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                ),
                 onPressed: _busy
                     ? null
                     : () async {
                         await showWebDavSyncSheet(context);
                       },
-                icon: const Icon(Icons.cloud_sync_outlined),
-                label: const Text('WebDAV 云同步（AI配置 / 阅读数据 / 离线书籍）'),
+                icon: const Icon(Icons.cloud_sync_outlined, size: 18),
+                label: const Text(
+                  'WebDAV 云同步与离线书籍管理',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
               ),
               const SizedBox(height: 4),
               SwitchListTile(
