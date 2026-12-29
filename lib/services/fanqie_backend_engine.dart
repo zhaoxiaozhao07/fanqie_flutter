@@ -605,7 +605,9 @@ class FanqieBackendEngine {
 
   Future<OnlineChapter?> _fetchDocument(
     String id, {
+    String? bookId,
     bool useSessionPool = false,
+    bool allowCmFallback = true,
   }) async {
     if (_chapterDocumentLoader != null) return _chapterDocumentLoader(id);
     if (_chapterLoader != null) {
@@ -614,7 +616,9 @@ class FanqieBackendEngine {
     }
     return _mobileGateway.fetchChapterDocument(
       id,
+      bookId: bookId,
       useSessionPool: useSessionPool,
+      allowCmFallback: allowCmFallback,
     );
   }
 
@@ -628,7 +632,11 @@ class FanqieBackendEngine {
   }) async {
     if (bookId.startsWith('local_')) return;
     if (!await onlineImages.hasSources(bookId, chapterId, text)) {
-      final document = await _fetchDocument(chapterId);
+      final document = await _fetchDocument(
+        chapterId,
+        bookId: bookId,
+        allowCmFallback: false,
+      );
       if (document == null) throw const FormatException('插图信息获取失败，请联网重试');
       if (document.text.trim() != text.trim()) {
         throw const FormatException('线上正文已变化，未改动原书，请勿删除阅读数据');
@@ -648,7 +656,11 @@ class FanqieBackendEngine {
     } on FormatException {
       // Signed CDN URLs can expire while a failed image stays in the sidecar.
       // Refresh only from the same full chapter and keep the old text intact.
-      final fresh = await _fetchDocument(chapterId);
+      final fresh = await _fetchDocument(
+        chapterId,
+        bookId: bookId,
+        allowCmFallback: false,
+      );
       if (fresh == null || fresh.text.trim() != text.trim()) rethrow;
       await onlineImages.saveSources(
         bookId,
@@ -684,9 +696,9 @@ class FanqieBackendEngine {
       }
     } catch (_) {}
 
-    // 3. 优先通过移动端通道获取完整无锁正文 (对接 reading.snssdk.com 移动端专属接口)
+    // 3. 优先通过移动端官方 DH 加密通道获取完整无锁正文（主通道支持插图，异常时自动切 CM 兜底）
     try {
-      final document = await _fetchDocument(cleanId);
+      final document = await _fetchDocument(cleanId, bookId: bookId);
       final mobileContent = document?.text;
       if (mobileContent != null &&
           ReaderCacheService.isReadable(mobileContent)) {
@@ -765,6 +777,7 @@ class FanqieBackendEngine {
               try {
                 final doc = await _fetchDocument(
                   chapter.itemId,
+                  bookId: bookId,
                   useSessionPool: true,
                 );
                 if (doc != null && ReaderCacheService.isReadable(doc.text)) {

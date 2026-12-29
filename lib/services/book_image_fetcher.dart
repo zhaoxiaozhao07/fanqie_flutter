@@ -26,6 +26,7 @@ class BookImageFetcher {
       const [
         'byteimg.com',
         'fqnovelpic.com',
+        'fanqiesdkpic.com',
         'pstatp.com',
         'toutiaoimg.com',
         'novelpic.com',

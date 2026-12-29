@@ -4,7 +4,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data' show BytesBuilder;
-import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter/foundation.dart';
 import 'package:pointycastle/digests/sm3.dart';
@@ -12,35 +11,31 @@ import 'package:pointycastle/export.dart' as pc;
 import '../models/comment.dart';
 import 'discussion_post_content.dart';
 
-/// 单个设备会话信息（用于避免单设备高频触发服务端限流）
-class _GatewaySession {
-  final String deviceId;
-  final String installId;
-  Uint8List contentKey;
-  int keyVer;
-  int requestCount = 0;
-  int reservedRequests = 0;
-  bool throttled = false;
-  Future<bool>? _refreshingKey;
+/// 限制流式解压体积的字节接收器，防止异常压缩载荷耗尽内存
+class _CappedByteSink extends ByteConversionSinkBase {
+  final BytesBuilder _builder;
+  final int _maxBytes;
 
-  _GatewaySession({
-    required this.deviceId,
-    required this.installId,
-    required this.contentKey,
-    required this.keyVer,
-  });
+  _CappedByteSink(this._builder, this._maxBytes);
 
-  bool isUsable(int maxRequests, {int requestBudget = 1}) =>
-      !throttled &&
-      requestCount + reservedRequests + requestBudget <= maxRequests;
+  @override
+  void add(List<int> chunk) {
+    if (_builder.length + chunk.length > _maxBytes) {
+      throw const FormatException('解压后的章节正文超过体积上限');
+    }
+    _builder.add(chunk);
+  }
+
+  @override
+  void close() {}
 }
 
 /// 番茄小说移动端接口与解密网关 (Fanqie Mobile Gateway)
-/// 参考 Fanqie-novel-Downloader (POf-L) 及移动端协议实现：
+/// 协议与安全设计：
 /// - 官方移动端正文读取；不把 Web 试读预览当作完整正文
 /// - 原生实现字节跳动移动端请求签名体系 (x-argus 551 + x-ladon + x-khronos + x-ss-req-ticket)
-/// - 原生实现正文动态 AES 密钥协商 (registerkey) 与全量章节内容解密
-/// - 支持动态匿名设备注册与多设备会话池轮换，防止单设备高频下载被限流返回空响应
+/// - 主通道：官方头条阅读 3071-bit Diffie-Hellman 密钥交换 + AES-256-CBC 解密（支持完整正文与插图，无需设备会话池）
+/// - 备用通道：官方 NovelFM 3072-bit MODP Group 15 (CM) DH 握手 + AES-256-CBC 解密（主通道异常且已知 bookId 时自动兜底）
 class FanqieMobileGateway {
   static final FanqieMobileGateway _instance = FanqieMobileGateway._internal();
   factory FanqieMobileGateway({
@@ -65,18 +60,22 @@ class FanqieMobileGateway {
     bool? allowDynamicRegistration,
     this.maxRequestsPerSession = defaultMaxRequestsPerSession,
     this.requestTimeout = const Duration(seconds: 10),
-  }) : _sharedClient = client,
-       _allowDynamicRegistration = allowDynamicRegistration ?? (client == null);
+  }) : _sharedClient = client;
 
   static const String readingBaseUrl = 'https://reading.snssdk.com';
   static const String userAgent = 'com.dragon.read';
+  static const String _toutiaoUserAgent =
+      'com.ss.android.article.news/13400 (Linux; U; Android 10; zh_CN; '
+      'tb8788p1_64_bsp; Build/QQ3A.200805.001; '
+      'Cronet/TTNetVersion:fc4cebd3 2024-12-10 QuicVersion:d9628e3d 2024-10-11)';
   static const int defaultMaxRequestsPerSession = 75;
   static const int defaultSessionPoolSize = 3;
+  static const int _maxChapterResponseBytes = 32 * 1024 * 1024;
+  static const int _maxInflatedChapterBytes = 32 * 1024 * 1024;
 
-  // 默认种子设备（与移动端对齐）
+  // 默认种子设备（用于评论及备用 CM 通道公共参数）
   final String _deviceId = '2187355326004404';
   final String _installId = '2187355326270644';
-  final bool _allowDynamicRegistration;
   final int maxRequestsPerSession;
   final Duration requestTimeout;
 
@@ -108,7 +107,7 @@ class FanqieMobileGateway {
     };
   }
 
-  // 16 字节 AES 密钥协商初始公共密钥
+  // 16 字节 AES 密钥协商初始公共密钥（base64: rCXGfd2POMGzeiNIgo4iLg==）
   static final Uint8List _sharedKey = Uint8List.fromList([
     172,
     37,
@@ -128,33 +127,51 @@ class FanqieMobileGateway {
     46,
   ]);
 
-  // 当前种子设备正文解密密钥
-  Uint8List? _contentKey;
-  int _keyVer = 0;
-  Completer<bool>? _refreshKeyCompleter;
+  // 头条阅读 DH 3071-bit 安全素数及其子群阶 q = (p - 1) / 2
+  static final BigInt _dhPrime = BigInt.parse(
+    '24103124269210325885520760221975660748569505485024599426541169419581088316'
+    '82612228890093858261341614673227141477904012196503648957050582631942730706'
+    '80500922306273474534107340669624601458936165977404102716924945320037872943'
+    '41703258437786591981437631937768598695240889401955773461198435453015470437'
+    '47207749969763750084308926339295559968882457872412993810129130294592999947'
+    '92636526405928464720973038494721168143446471443848852094012745984428885933'
+    '6526896320919633919',
+  );
+  static final BigInt _dhPrimeOrder = (_dhPrime - BigInt.one) >> 1;
+
+  // NovelFM CM 3072-bit MODP (RFC 3526 Group 15) 安全素数及其子群阶 q = (p - 1) / 2
+  static final BigInt _cmPrime = BigInt.parse(
+    'ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74'
+    '020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f1437'
+    '4fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7ed'
+    'ee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf05'
+    '98da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb'
+    '9ed529077096966d670c354e4abc9804f1746c08ca237327ffffffffffffffff',
+    radix: 16,
+  );
+  static final BigInt _cmPrimeOrder = (_cmPrime - BigInt.one) >> 1;
+
+  static final Random _secureRandom = Random.secure();
+
   HttpClient? _sharedClient;
   final _forumIds = <String, ({String id, DateTime expires})>{};
   final _forumRequests = <String, Future<String?>>{};
 
-  // 多设备会话池，用于大批量下载分摊请求并规避单设备限流
-  final List<_GatewaySession> _sessionPool = [];
-  _GatewaySession? _seedSession;
-  int _sessionCursor = 0;
-  Future<void>? _poolPreparation;
-  int _registrationGeneration = 0;
-  DateTime? _registrationRetryAfter;
-
-  // A single wall-clock deadline includes connecting, headers and the entire
-  // body. Cancelling the subscription and aborting the request releases sockets
-  // even when headers arrive but the server never finishes sending data.
-  Future<({int status, Uint8List bytes})> _requestBytes(
+  /// 发起受总超时和响应体积上限约束的 HTTP 请求，同时返回关键响应头。
+  /// 超时或超限时立即取消流订阅并中止连接，避免慢速流或大包占满连接池。
+  Future<({int status, Uint8List bytes, Map<String, String> headers})>
+  _requestWithHeaders(
     Uri uri, {
     bool post = false,
     Map<String, String> headers = const {},
     List<int>? body,
     required int maxBytes,
+    List<String> captureHeaders = const [],
   }) {
-    final done = Completer<({int status, Uint8List bytes})>();
+    final done =
+        Completer<
+          ({int status, Uint8List bytes, Map<String, String> headers})
+        >();
     HttpClientRequest? request;
     StreamSubscription<List<int>>? subscription;
     final bytes = BytesBuilder(copy: false);
@@ -188,12 +205,25 @@ class FanqieMobileGateway {
           await response.listen((_) {}).cancel();
           return;
         }
+        final captured = <String, String>{};
+        if (captureHeaders.isNotEmpty) {
+          for (final name in captureHeaders) {
+            final value = response.headers.value(name);
+            if (value != null && value.isNotEmpty) {
+              captured[name.toLowerCase()] = value;
+            }
+          }
+        }
         if (response.statusCode != 200 || response.contentLength > maxBytes) {
           await response.listen((_) {}).cancel();
           if (response.contentLength > maxBytes) {
             fail(const FormatException('移动接口响应过大'));
           } else if (!done.isCompleted) {
-            done.complete((status: response.statusCode, bytes: Uint8List(0)));
+            done.complete((
+              status: response.statusCode,
+              bytes: Uint8List(0),
+              headers: captured,
+            ));
           }
           return;
         }
@@ -212,6 +242,7 @@ class FanqieMobileGateway {
               done.complete((
                 status: response.statusCode,
                 bytes: bytes.takeBytes(),
+                headers: captured,
               ));
             }
           },
@@ -232,472 +263,374 @@ class FanqieMobileGateway {
     return _sharedClient!;
   }
 
-  /// 为批量下载预热多设备会话池，降低单设备触发 100 章限流的概率
+  /// 兼容旧调用方：当前 DH 正文通道按次独立协商，无需预先注册设备会话池
   Future<void> prepareDownloadSessionPool({
     int desiredSize = defaultSessionPoolSize,
-  }) async {
-    if (!_allowDynamicRegistration) return;
-    // Prewarming and replenishment share one serialized registration budget.
-    final pending = _poolPreparation;
-    if (pending != null) {
-      await pending;
-      return;
-    }
-    final retryAfter = _registrationRetryAfter;
-    if (retryAfter != null && DateTime.now().isBefore(retryAfter)) return;
-    final work = _preparePool(desiredSize.clamp(1, 5));
-    _poolPreparation = work;
-    try {
-      await work;
-    } finally {
-      if (identical(_poolPreparation, work)) _poolPreparation = null;
-    }
-  }
+  }) async {}
 
-  Future<void> _preparePool(int target) async {
-    _pruneSessions();
-    final needed = target - _sessionPool.length;
-    if (needed <= 0) return;
-
-    final results = await Future.wait(
-      List.generate(needed, (_) => _createDynamicSession()),
-    );
-    // Keep a finite outage decision across sequential reads and prewarming.
-    // Existing usable sessions and the negotiated seed remain available.
-    _registrationRetryAfter = results.any((session) => session == null)
-        ? DateTime.now().add(const Duration(minutes: 1))
-        : null;
-    for (final session in results) {
-      if (session != null &&
-          !_sessionPool.any((s) => s.deviceId == session.deviceId)) {
-        _sessionPool.add(session);
-        _registrationGeneration++;
-      }
-    }
-  }
-
-  void _pruneSessions() {
-    // Reservations only affect temporary eligibility. Completion can release
-    // them, so retire a device only for actual exhaustion or throttling.
-    _sessionPool.removeWhere(
-      (s) => s.throttled || s.requestCount >= maxRequestsPerSession,
-    );
-  }
-
-  Future<({_GatewaySession session, int budget})?> _acquireSession({
-    bool preferPool = false,
-    required int requestBudget,
-  }) async {
-    final budget = min(requestBudget, maxRequestsPerSession);
-    if (budget <= 0) return null;
-    if (_allowDynamicRegistration) {
-      // Reserve the bounded recovery budget synchronously, so other readers
-      // cannot consume the slots needed to retry this device's refreshed key.
-      for (var round = 0; round < 5; round++) {
-        _pruneSessions();
-        for (var offset = 0; offset < _sessionPool.length; offset++) {
-          final session =
-              _sessionPool[(_sessionCursor + offset) % _sessionPool.length];
-          final sessionBudget = min(
-            budget,
-            maxRequestsPerSession - session.requestCount,
-          );
-          if (!session.isUsable(
-            maxRequestsPerSession,
-            requestBudget: sessionBudget,
-          )) {
-            continue;
-          }
-          _sessionCursor = (_sessionCursor + offset + 1) % 0x7fffffff;
-          session.reservedRequests += sessionBudget;
-          return (session: session, budget: sessionBudget);
-        }
-        final generation = _registrationGeneration;
-        await prepareDownloadSessionPool(
-          // Occupied sessions still count toward the retained pool cap.
-          desiredSize:
-              _sessionPool.length + (preferPool ? defaultSessionPoolSize : 1),
-        );
-        _pruneSessions();
-        if (generation == _registrationGeneration) {
-          if (_sessionPool.isEmpty) break; // Registration outage.
-          // A bounded yield lets already-finishing requests release their
-          // reservations. Never wait indefinitely for a busy device.
-          await Future<void>.delayed(Duration.zero);
-        }
-      }
-    }
-    // Registration outages still use negotiated seed keys, never guessed keys.
-    if (_contentKey == null && !await refreshKey()) return null;
-    final seed = _seedSession ??= _GatewaySession(
-      deviceId: _deviceId,
-      installId: _installId,
-      contentKey: _contentKey!,
-      keyVer: _keyVer,
-    );
-    seed.contentKey = _contentKey!;
-    seed.keyVer = _keyVer;
-    final seedBudget = min(
-      budget,
-      maxRequestsPerSession - seed.requestCount - seed.reservedRequests,
-    );
-    if (seedBudget <= 0 || seed.throttled) return null;
-    seed.reservedRequests += seedBudget;
-    return (session: seed, budget: seedBudget);
-  }
-
-  /// 向官方匿名设备注册接口申请全新 device_id 与 install_id，并完成 AES 密钥协商
-  Future<_GatewaySession?> _createDynamicSession() async {
-    try {
-      final registered = await _registerAnonymousDevice();
-      if (registered == null) return null;
-      final negotiated = await _negotiateKeyForDevice(
-        registered.deviceId,
-        registered.installId,
-      );
-      if (negotiated == null) return null;
-      return _GatewaySession(
-        deviceId: registered.deviceId,
-        installId: registered.installId,
-        contentKey: negotiated.key,
-        keyVer: negotiated.keyVer,
-      );
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('FanqieMobileGateway _createDynamicSession error: $e');
-      }
-      return null;
-    }
-  }
-
-  Future<({String deviceId, String installId})?>
-  _registerAnonymousDevice() async {
-    final rnd = Random();
-    String hex(int len) =>
-        List.generate(len, (_) => rnd.nextInt(16).toRadixString(16)).join();
-    final openudid = hex(16);
-    final clientudid = '${hex(8)}-${hex(4)}-4${hex(3)}-a${hex(3)}-${hex(12)}';
-
-    final payload = {
-      'magic_tag': 'ss_app_log',
-      'header': {
-        'display_name': '番茄免费小说',
-        'update_version_code': 70132,
-        'manifest_version_code': 70132,
-        'aid': 1967,
-        'channel': '43536163a',
-        'appkey': '57bfa27c67e58e7d920028d3',
-        'package': 'com.dragon.read',
-        'app_version': '7.0.1.32',
-        'version_code': 70132,
-        'sdk_version': '2.12.1-rc.17',
-        'os': 'Android',
-        'os_version': '10',
-        'os_api': 29,
-        'device_model': 'P30',
-        'device_brand': 'realme',
-        'device_manufacturer': 'realme',
-        'cpu_abi': 'arm64-v8a',
-        'release_build': 'c9a68b2_20251015',
-        'density_dpi': 480,
-        'display_density': 'xhdpi',
-        'resolution': '2340x1080',
-        'language': 'zh',
-        'timezone': 8,
-        'access': 'wifi',
-        'not_request_sender': 0,
-        'rom': 'RMX1901_11_A.15',
-        'rom_version': 'coloros_v6.0',
-        'openudid': openudid,
-        'clientudid': clientudid,
-        'req_id': clientudid,
-        'region': 'CN',
-        'tz_name': 'Asia/Shanghai',
-        'tz_offset': 28800,
-        'sim_region': 'cn',
-      },
-      '_gen_time': DateTime.now().millisecondsSinceEpoch,
-    };
-
-    final uri = Uri.https('log.snssdk.com', '/service/2/device_register/', {
-      'aid': '1967',
-      'app_name': 'novelapp',
-      'version_code': '70132',
-      'version_name': '7.0.1.32',
-      'device_platform': 'android',
-      'os': 'android',
-    });
-
-    final response = await _requestBytes(
-      uri,
-      post: true,
-      headers: {'Content-Type': 'application/json; charset=utf-8'},
-      body: utf8.encode(jsonEncode(payload)),
-      maxBytes: 1024 * 1024,
-    );
-    if (response.status != 200) return null;
-    final j = jsonDecode(utf8.decode(response.bytes));
-    if (j is! Map) return null;
-
-    final deviceId =
-        j['device_id_str']?.toString() ?? j['device_id']?.toString() ?? '';
-    final installId =
-        j['install_id_str']?.toString() ?? j['install_id']?.toString() ?? '';
-    if (deviceId.isEmpty ||
-        deviceId == '0' ||
-        installId.isEmpty ||
-        installId == '0') {
-      return null;
-    }
-    return (deviceId: deviceId, installId: installId);
-  }
+  /// 兼容旧调用方：当前 DH 正文通道无需预先协商全局密钥
+  Future<bool> refreshKey() async => true;
 
   /// 获取单章完整正文（突破 200 字锁章限制）
-  Future<String?> fetchChapter(String itemId, {int retryCount = 0}) async =>
-      (await fetchChapterDocument(itemId, retryCount: retryCount))?.text;
+  Future<String?> fetchChapter(
+    String itemId, {
+    String? bookId,
+    int retryCount = 0,
+  }) async => (await fetchChapterDocument(
+    itemId,
+    bookId: bookId,
+    retryCount: retryCount,
+  ))?.text;
 
+  /// 获取单章完整文档（含清洗后正文与插图定位信息）
+  /// 主通道走官方头条阅读 DH 加密接口（保留插图且高并发稳定）；
+  /// 当主通道未返回可用正文且提供了有效 bookId、且允许无图兜底时，自动回退至 NovelFM CM 通道。
   Future<OnlineChapter?> fetchChapterDocument(
     String itemId, {
+    String? bookId,
     int retryCount = 0,
     bool useSessionPool = false,
+    bool allowCmFallback = true,
   }) async {
     final cleanId = itemId.trim();
     if (cleanId.isEmpty) return null;
-    _GatewaySession? session;
-    var remainingRequests = 0;
-    // At most four chapter requests, including throttling/key/network recovery.
-    try {
-      for (var attempt = retryCount.clamp(0, 3); attempt <= 3; attempt++) {
-        if (session == null) {
-          final acquired = await _acquireSession(
-            preferPool: useSessionPool,
-            requestBudget: 4 - attempt,
-          );
-          if (acquired == null) return null;
-          session = acquired.session;
-          remainingRequests = acquired.budget;
-        }
-        if (remainingRequests <= 0) return null;
-        final uri = Uri.https(
-          'reading.snssdk.com',
-          '/reading/reader/full/v',
-          _buildCommonParams(
-            deviceId: session.deviceId,
-            installId: session.installId,
-            extra: {'item_id': cleanId, 'req_type': '1'},
-          ),
-        );
-        try {
-          // Charge every physical chapter attempt, including failures/retries.
-          remainingRequests--;
-          session.reservedRequests--;
-          session.requestCount++;
-          final response = await _requestBytes(
-            uri,
-            headers: signRequest(uri.toString()),
-            maxBytes: 32 * 1024 * 1024,
-          );
-          final throttled =
-              response.status == 429 ||
-              (response.status == 200 && response.bytes.isEmpty);
-          if (throttled) {
-            if (_allowDynamicRegistration) {
-              session.throttled = true;
-              _sessionPool.remove(session);
-            }
-            session.reservedRequests -= remainingRequests;
-            remainingRequests = 0;
-            session = null;
-            if (attempt >= (_allowDynamicRegistration ? 3 : 1)) return null;
-            await Future<void>.delayed(
-              Duration(milliseconds: 150 * (attempt + 1)),
-            );
-            continue;
-          }
-          if (response.status != 200) return null;
-          final j = jsonDecode(utf8.decode(response.bytes));
-          if (j is! Map || j['code'] != 0 || j['data'] is! Map) return null;
-          final data = j['data'] as Map;
-          final encrypted = data['content']?.toString() ?? '';
-          final version =
-              int.tryParse(data['key_version']?.toString() ?? '0') ?? 0;
-          if (encrypted == 'Invalid' ||
-              (version != 0 && version != session.keyVer)) {
-            if (attempt >= 2 || remainingRequests <= 0) return null;
-            if (!await _refreshSessionKey(session)) return null;
-            // Reuse this exact refreshed device/key; rotation would consume all
-            // retries on the other expired pool keys before ever decrypting.
-            continue;
-          }
-          if (encrypted.isEmpty) return null;
-          final html = _decryptAesCbc(
-            encrypted,
-            session.contentKey,
-            isCompressed: data['compress_status'] == 1,
-          );
-          return html == null || html.isEmpty
-              ? null
-              : OnlineChapter.parse(html);
-        } on FormatException catch (e) {
-          if (kDebugMode) {
-            debugPrint('FanqieMobileGateway invalid response: $e');
-          }
-          return null;
-        } catch (e) {
-          if (kDebugMode) {
-            debugPrint('FanqieMobileGateway fetchChapter error: $e');
-          }
-          if (attempt >= 2 || remainingRequests <= 0) return null;
-          await Future<void>.delayed(
-            Duration(milliseconds: 200 * (attempt + 1)),
-          );
-        }
-      }
-      return null;
-    } finally {
-      // Success, malformed content, failed key negotiation and bounded recovery
-      // exits release unused slots without resetting actual usage. This is not
-      // an immediate task-cancellation hook.
-      if (session != null) session.reservedRequests -= remainingRequests;
-    }
-  }
 
-  Future<bool> _refreshSessionKey(_GatewaySession session) async {
-    if (session.deviceId == _deviceId) {
-      if (!await refreshKey()) return false;
-      session.contentKey = _contentKey!;
-      session.keyVer = _keyVer;
-      return true;
-    }
-    final pending = session._refreshingKey;
-    if (pending != null) return pending;
-    final future = _negotiateKeyForDevice(session.deviceId, session.installId)
-        .then((result) {
-          if (result == null) return false;
-          session.contentKey = result.key;
-          session.keyVer = result.keyVer;
-          if (session.deviceId == _deviceId) {
-            _contentKey = result.key;
-            _keyVer = result.keyVer;
-          }
-          return true;
-        })
-        .catchError((_) => false)
-        .whenComplete(() {
-          session._refreshingKey = null;
-        });
-    session._refreshingKey = future;
-    return future;
-  }
-
-  Future<({Uint8List key, int keyVer})?> _negotiateKeyForDevice(
-    String deviceId,
-    String installId,
-  ) async {
-    var id = BigInt.parse(deviceId);
-    final idBytes = Uint8List(16);
-    for (int i = 15; i >= 0; i--) {
-      idBytes[i] = (id & BigInt.from(0xFF)).toInt();
-      id >>= 8;
-    }
-    final reversedId = Uint8List.fromList(idBytes.reversed.toList());
-
-    final iv = Uint8List(16);
-    final rnd = Random();
-    for (int i = 0; i < 16; i++) {
-      iv[i] = rnd.nextInt(256);
-    }
-
-    final padded = _pkcs7Pad(reversedId, 16);
-    final encrypted = _aesCbcEncrypt(padded, _sharedKey, iv);
-
-    final content = Uint8List(iv.length + encrypted.length);
-    content.setRange(0, iv.length, iv);
-    content.setRange(iv.length, content.length, encrypted);
-
-    final plainBody = jsonEncode({'content': base64.encode(content)});
-    final gzipped = GZipEncoder().encode(utf8.encode(plainBody));
-
-    final queryParams = _buildCommonParams(
-      deviceId: deviceId,
-      installId: installId,
+    final primary = await _fetchChapterViaToutiaoDh(
+      cleanId,
+      retryCount: retryCount,
     );
+    if (primary != null) return primary;
 
-    final uri = Uri.https(
-      'reading.snssdk.com',
-      '/reading/crypt/registerkey',
-      queryParams,
-    );
-    final sigHeaders = signRequest(uri.toString(), body: gzipped);
-
-    final response = await _requestBytes(
-      uri,
-      post: true,
-      headers: {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Content-Encoding': 'gzip',
-        ...sigHeaders,
-      },
-      body: gzipped,
-      maxBytes: 1024 * 1024,
-    );
-    if (response.status != 200) return null;
-    final jsonStr = utf8.decode(response.bytes);
-    final j = jsonDecode(jsonStr);
-
-    if (j is! Map || j['code'] != 0 || j['data'] is! Map) {
-      return null;
-    }
-    final keyVersion = int.tryParse(j['data']?['keyver']?.toString() ?? '');
-    final encryptedKey = j['data']?['key']?.toString();
-    if (encryptedKey == null || encryptedKey.isEmpty) return null;
-    final keyBuf = base64.decode(encryptedKey);
-    if (keyBuf.length < 32 || (keyBuf.length - 16) % 16 != 0) {
-      return null;
-    }
-    final kIv = Uint8List.sublistView(keyBuf, 0, 16);
-    final kCt = Uint8List.sublistView(keyBuf, 16);
-
-    var decKey = _aesCbcDecrypt(kCt, _sharedKey, kIv);
-    final padVal = decKey.last;
-    if (padVal > 0 &&
-        padVal <= 16 &&
-        decKey.sublist(decKey.length - padVal).every((b) => b == padVal)) {
-      decKey = Uint8List.sublistView(decKey, 0, decKey.length - padVal);
-    }
-    if (decKey.length == 16 && keyVersion != null && keyVersion > 0) {
-      return (key: decKey, keyVer: keyVersion);
+    final cleanBookId = bookId?.trim() ?? '';
+    if (allowCmFallback &&
+        cleanBookId.isNotEmpty &&
+        !cleanBookId.startsWith('local_') &&
+        cleanBookId != '_shared') {
+      return _fetchChapterViaCmMget(
+        cleanBookId,
+        cleanId,
+        retryCount: retryCount,
+      );
     }
     return null;
   }
 
-  /// 协商并刷新正文 AES 密钥
-  Future<bool> refreshKey() async {
-    if (_refreshKeyCompleter != null) {
-      return _refreshKeyCompleter!.future;
-    }
-    final completer = Completer<bool>();
-    _refreshKeyCompleter = completer;
+  /// 主通道：官方头条阅读 DH 加密正文接口 (aid=13, support_image=1)
+  Future<OnlineChapter?> _fetchChapterViaToutiaoDh(
+    String itemId, {
+    int retryCount = 0,
+  }) async {
+    final uri = Uri.https(
+      'novel.snssdk.com',
+      '/api/novel/book/reader/content/v1',
+      {
+        'aid': '13',
+        'app_name': 'novelapp',
+        'channel': '0',
+        'device_platform': 'android',
+        'device_type': '25053RT47C',
+        'item_id': itemId,
+        'os_version': '10',
+        'support_image': '1',
+        'version_code': '66.9',
+      },
+    );
 
-    try {
-      final result = await _negotiateKeyForDevice(_deviceId, _installId);
-      if (result != null) {
-        _contentKey = result.key;
-        _keyVer = result.keyVer;
-        completer.complete(true);
-        return true;
+    final startAttempt = retryCount.clamp(0, 3);
+    for (var attempt = startAttempt; attempt <= 3; attempt++) {
+      try {
+        final handshake = _createToutiaoDhHandshake();
+        final sigHeaders = signRequest(uri.toString());
+        final response = await _requestWithHeaders(
+          uri,
+          headers: {
+            'User-Agent': _toutiaoUserAgent,
+            'y': handshake.yHeader,
+            ...sigHeaders,
+          },
+          maxBytes: _maxChapterResponseBytes,
+          captureHeaders: const ['y', 'c'],
+        );
+
+        final retryable =
+            response.status == 429 ||
+            response.status >= 500 ||
+            (response.status == 200 && response.bytes.isEmpty);
+        if (retryable) {
+          if (attempt >= 3) return null;
+          await Future<void>.delayed(
+            Duration(milliseconds: 150 * (attempt + 1)),
+          );
+          continue;
+        }
+        if (response.status != 200) return null;
+
+        final jsonObj = jsonDecode(utf8.decode(response.bytes));
+        if (jsonObj is! Map ||
+            jsonObj['code'] != 0 ||
+            jsonObj['data'] is! Map) {
+          return null;
+        }
+        final data = jsonObj['data'] as Map;
+        final dataContent = data['content']?.toString() ?? '';
+        final yResp = response.headers['y'] ?? '';
+        final rawCHeader = response.headers['c'] ?? '';
+        final encrypted =
+            (rawCHeader.isEmpty || rawCHeader == '1') && dataContent.isNotEmpty
+            ? dataContent
+            : rawCHeader;
+
+        if (encrypted.isEmpty || encrypted == 'Invalid') return null;
+
+        String? html;
+        if (yResp.isNotEmpty) {
+          html = _decryptDhAes256(
+            serverPublicKeyB64: yResp,
+            encryptedContentB64: encrypted,
+            privateKey: handshake.privateKey,
+            prime: _dhPrime,
+            primeOrder: _dhPrimeOrder,
+          );
+        } else if (rawCHeader == '1') {
+          // 响应声明正文已加密但缺失服务端公钥，绝不把密文当作明文返回
+          return null;
+        } else if (dataContent.contains('<')) {
+          html = dataContent;
+        }
+
+        if (html == null || html.isEmpty) return null;
+        final parsed = OnlineChapter.parse(html);
+        return parsed.text.trim().isEmpty ? null : parsed;
+      } on FormatException catch (e) {
+        if (kDebugMode) {
+          debugPrint('FanqieMobileGateway toutiao DH invalid response: $e');
+        }
+        return null;
+      } catch (e) {
+        if (kDebugMode) {
+          debugPrint('FanqieMobileGateway toutiao DH fetchChapter error: $e');
+        }
+        if (attempt >= 2) return null;
+        await Future<void>.delayed(Duration(milliseconds: 200 * (attempt + 1)));
       }
-      completer.complete(false);
-      return false;
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('FanqieMobileGateway refreshKey error: $e');
-      }
-      completer.complete(false);
-      return false;
-    } finally {
-      _refreshKeyCompleter = null;
     }
+    return null;
+  }
+
+  /// 备用兜底通道：官方 NovelFM CM DH 加密正文接口 (aid=3040)
+  Future<OnlineChapter?> _fetchChapterViaCmMget(
+    String bookId,
+    String itemId, {
+    int retryCount = 0,
+  }) async {
+    final uri = Uri.https(
+      'novelfm-hl.snssdk.com',
+      '/novelfm/playerapi/full/mget/v1/',
+      {
+        'aid': '3040',
+        'app_name': 'novelapp',
+        'channel': '0',
+        'device_id': _deviceId,
+        'device_platform': 'android',
+        'device_type': 'UGFFI55',
+        'iid': _installId,
+        'os_version': '0',
+        'version_code': '58932',
+        'version_name': '5.8.9.32',
+      },
+    );
+
+    final startAttempt = retryCount.clamp(0, 2);
+    for (var attempt = startAttempt; attempt <= 2; attempt++) {
+      try {
+        final handshake = _createCmHandshake();
+        final reqBody = utf8.encode(
+          jsonEncode({
+            'book_id': bookId,
+            'item_ids': [itemId],
+            'key': handshake.clientKey,
+          }),
+        );
+        final sigHeaders = signRequest(uri.toString(), body: reqBody);
+        final response = await _requestWithHeaders(
+          uri,
+          post: true,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            ...sigHeaders,
+          },
+          body: reqBody,
+          maxBytes: _maxChapterResponseBytes,
+        );
+
+        final retryable =
+            response.status == 429 ||
+            response.status >= 500 ||
+            (response.status == 200 && response.bytes.isEmpty);
+        if (retryable) {
+          if (attempt >= 2) return null;
+          await Future<void>.delayed(
+            Duration(milliseconds: 150 * (attempt + 1)),
+          );
+          continue;
+        }
+        if (response.status != 200) return null;
+
+        final jsonObj = jsonDecode(utf8.decode(response.bytes));
+        if (jsonObj is! Map ||
+            jsonObj['code'] != 0 ||
+            jsonObj['data'] is! Map) {
+          return null;
+        }
+        final itemInfos = (jsonObj['data'] as Map)['item_infos'];
+        Map? itemObj;
+        if (itemInfos is Map) {
+          final entry = itemInfos[itemId];
+          if (entry is Map) itemObj = entry;
+        } else if (itemInfos is List) {
+          for (final entry in itemInfos) {
+            if (entry is Map &&
+                (entry['item_id']?.toString() == itemId ||
+                    itemInfos.length == 1)) {
+              itemObj = entry;
+              break;
+            }
+          }
+        }
+        if (itemObj == null) return null;
+
+        final serverKey = itemObj['key']?.toString() ?? '';
+        final encrypted = itemObj['content']?.toString() ?? '';
+        if (serverKey.isEmpty || encrypted.isEmpty || encrypted == 'Invalid') {
+          return null;
+        }
+        final html = _decryptDhAes256(
+          serverPublicKeyB64: serverKey,
+          encryptedContentB64: encrypted,
+          privateKey: handshake.privateKey,
+          prime: _cmPrime,
+          primeOrder: _cmPrimeOrder,
+        );
+        if (html == null || html.isEmpty) return null;
+        final parsed = OnlineChapter.parse(html);
+        return parsed.text.trim().isEmpty ? null : parsed;
+      } on FormatException catch (e) {
+        if (kDebugMode) {
+          debugPrint('FanqieMobileGateway CM invalid response: $e');
+        }
+        return null;
+      } catch (e) {
+        if (kDebugMode) {
+          debugPrint('FanqieMobileGateway CM fetchChapter error: $e');
+        }
+        if (attempt >= 1) return null;
+        await Future<void>.delayed(Duration(milliseconds: 200 * (attempt + 1)));
+      }
+    }
+    return null;
+  }
+
+  /// 生成头条阅读 DH 客户端握手请求头 `y` 与私钥 `a`
+  static ({BigInt privateKey, String yHeader}) _createToutiaoDhHandshake() {
+    final privBytes = _randomBytes(32);
+    final privateKey = _bytesToBigIntBE(privBytes);
+    final publicKey = BigInt.two.modPow(privateKey, _dhPrime);
+    final pubBytes = _bigIntToJavaBytes(publicKey);
+    final iv = _randomBytes(16);
+    final ct = _aesCbcEncrypt(_pkcs7Pad(pubBytes, 16), _sharedKey, iv);
+    final blob = Uint8List(iv.length + ct.length)
+      ..setRange(0, iv.length, iv)
+      ..setRange(iv.length, iv.length + ct.length, ct);
+    return (privateKey: privateKey, yHeader: base64.encode(blob));
+  }
+
+  /// 生成 NovelFM CM 握手载荷 `key` 与私钥 `a`
+  static ({BigInt privateKey, String clientKey}) _createCmHandshake() {
+    final privBytes = _randomBytes(32);
+    final privateKey = _bytesToBigIntBE(privBytes) % (_cmPrime - BigInt.one);
+    final publicKey = BigInt.two.modPow(privateKey, _cmPrime);
+    final pubBytes = _bigIntToBytesBE(publicKey);
+    final iv = _randomBytes(16);
+    final ct = _aesCbcEncrypt(_pkcs7Pad(pubBytes, 16), _sharedKey, iv);
+    final blob = Uint8List(iv.length + ct.length)
+      ..setRange(0, iv.length, iv)
+      ..setRange(iv.length, iv.length + ct.length, ct);
+    return (privateKey: privateKey, clientKey: base64.encode(blob));
+  }
+
+  /// 校验服务端 DH 公钥并派生 32 字节 AES-256-CBC 密钥解密正文
+  static String? _decryptDhAes256({
+    required String serverPublicKeyB64,
+    required String encryptedContentB64,
+    required BigInt privateKey,
+    required BigInt prime,
+    required BigInt primeOrder,
+  }) {
+    try {
+      final peerBytes = base64.decode(serverPublicKeyB64);
+      if (peerBytes.isEmpty) return null;
+      final peerKey = _bytesToBigIntBE(peerBytes);
+      // 拒绝退化或非法子群公钥，避免派生弱共享密钥
+      if (peerKey <= BigInt.one ||
+          peerKey >= prime - BigInt.one ||
+          peerKey.modPow(primeOrder, prime) != BigInt.one) {
+        return null;
+      }
+      final shared = peerKey.modPow(privateKey, prime);
+      final sharedBytes = _bigIntToBytesBE(shared);
+      if (sharedBytes.length < 32) return null;
+      final aesKey = Uint8List.sublistView(sharedBytes, 0, 32);
+      return _decryptAesCbc(encryptedContentB64, aesKey);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Uint8List _randomBytes(int length) {
+    final out = Uint8List(length);
+    for (var i = 0; i < length; i++) {
+      out[i] = _secureRandom.nextInt(256);
+    }
+    return out;
+  }
+
+  static BigInt _bytesToBigIntBE(List<int> bytes) {
+    if (bytes.isEmpty) return BigInt.zero;
+    final sb = StringBuffer();
+    for (final b in bytes) {
+      sb.write(b.toRadixString(16).padLeft(2, '0'));
+    }
+    return BigInt.parse(sb.toString(), radix: 16);
+  }
+
+  static Uint8List _bigIntToBytesBE(BigInt value) {
+    if (value <= BigInt.zero) return Uint8List(0);
+    var hex = value.toRadixString(16);
+    if (hex.length.isOdd) hex = '0$hex';
+    return _hexToBytes(hex);
+  }
+
+  /// Java BigInteger.toByteArray 等价编码：大端表示，最高位为 1 时补前导 0x00 保持正号
+  static Uint8List _bigIntToJavaBytes(BigInt value) {
+    final bytes = _bigIntToBytesBE(value);
+    if (bytes.isNotEmpty && (bytes[0] & 0x80) != 0) {
+      final out = Uint8List(bytes.length + 1);
+      out[0] = 0;
+      out.setRange(1, out.length, bytes);
+      return out;
+    }
+    return bytes;
+  }
+
+  /// 带体积上限保护的 Gzip 解压，防止异常压缩载荷造成内存溢出
+  static Uint8List _gunzipCapped(Uint8List data, int maxBytes) {
+    final builder = BytesBuilder(copy: false);
+    final sink = gzip.decoder.startChunkedConversion(
+      _CappedByteSink(builder, maxBytes),
+    );
+    sink.add(data);
+    sink.close();
+    return builder.takeBytes();
   }
 
   /// 清洗移动端正文 HTML，还原标准排版与标题
@@ -1727,8 +1660,8 @@ class FanqieMobileGateway {
     return null;
   }
 
-  /// AES-128-CBC 解密正文并处理 Gzip
-  String? _decryptAesCbc(
+  /// AES-CBC (128/256) 解密正文并处理 Gzip
+  static String? _decryptAesCbc(
     String encContent,
     Uint8List key, {
     bool isCompressed = false,
@@ -1752,7 +1685,7 @@ class FanqieMobileGateway {
       pt = Uint8List.sublistView(pt, 0, pt.length - padVal);
 
       if (isCompressed || (pt.length >= 2 && pt[0] == 0x1f && pt[1] == 0x8b)) {
-        final decompressed = GZipDecoder().decodeBytes(pt);
+        final decompressed = _gunzipCapped(pt, _maxInflatedChapterBytes);
         return utf8.decode(decompressed);
       }
       return utf8.decode(pt);
@@ -1844,15 +1777,18 @@ class FanqieMobileGateway {
       randomBytes[i] = rnd.nextInt(256);
     }
 
-    final ladon = _ladonEncrypt(ts, 1611921764, 1967, randomBytes);
+    final aid = int.tryParse(uri.queryParameters['aid'] ?? '') ?? 1967;
+    final versionName = uri.queryParameters['version_name'] ?? '';
+    final ladon = _ladonEncrypt(ts, 1611921764, aid, randomBytes);
     final argus = _argusGetSign(
       queryString: query,
       stubHex: stubHex,
       timestamp: ts,
-      aid: 1967,
+      aid: aid,
       licenseId: 1611921764,
-      deviceId: uri.queryParameters['device_id'] ?? '2187355326004404',
-      installId: uri.queryParameters['iid'] ?? '2187355326270644',
+      deviceId: uri.queryParameters['device_id'] ?? '',
+      installId: uri.queryParameters['iid'] ?? '',
+      versionName: versionName,
     );
 
     final headers = <String, String>{
@@ -1875,6 +1811,7 @@ class FanqieMobileGateway {
     required int licenseId,
     required String deviceId,
     required String installId,
+    required String versionName,
   }) {
     final randField = Random().nextInt(0x7FFFFFFF);
     final bodyHash = stubHex.isEmpty
@@ -1891,7 +1828,7 @@ class FanqieMobileGateway {
     bean.putUtf8(4, aid.toString());
     bean.putUtf8(5, deviceId);
     bean.putUtf8(6, licenseId.toString());
-    bean.putUtf8(7, '7.0.1.32');
+    bean.putUtf8(7, versionName);
     bean.putUtf8(8, 'v04.04.05-ov-android');
     bean.putVarint(9, 134744640);
     bean.putBytes(10, Uint8List(8));

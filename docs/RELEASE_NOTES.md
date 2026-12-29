@@ -1,3 +1,15 @@
+## v4.2.4 — 修复番茄小说无法在线阅读与下载章节（Android / Windows / macOS 三平台统一发布，构建 351）
+
+- **修复番茄小说可加载目录但无法阅读正文和下载章节的问题**：
+  - 上游旧版移动端正文接口 `/reading/reader/full/v` 与 `/reading/reader/batch_full/v` 已返回空响应/错误码导致正文拉取全面失效。
+  - 将内置移动端网关主通道升级为官方头条阅读 3071-bit Diffie-Hellman 密钥交换 + AES-256-CBC 解密正文接口（`novel.snssdk.com/api/novel/book/reader/content/v1`，支持完整无锁正文与插图 `support_image=1`，并执行服务端公钥子群校验、体积上限保护及严格 UTF-8 校验）。
+  - 新增官方 NovelFM 3072-bit MODP Group 15 (CM) DH 通道作为主通道异常且已知书籍 ID 时的自动兜底通道；插图修复路径显式保持走支持插图的主通道。
+  - 修复请求签名模块 `signRequest` 固定 `aid=1967` 与 `version_name=7.0.1.32` 的限制，改为按请求 URL 动态提取签名参数。
+- **修复新版插图图床域名下载被拦截的问题**：
+  - 将官方 DH 正文接口返回的签名插图 CDN 域名 `fanqiesdkpic.com` 加入 `BookImageFetcher` 域名白名单，恢复含插图章节的在线展示、离线缓存与 EPUB 下载。
+- **三平台同步更新**：本次 `v4.2.4` 为 Android / Windows / macOS 三平台统一发布，Windows / macOS 桌面客户端同步包含自 `v4.1.1` 以来的 WebDAV 同步墓碑闭环、沉浸式听书协议与稳定性修复及本次番茄正文通道升级。
+- **兼容性与发布校验**：`4.2.4+351`，标签 `v4.2.4`，未变更 `pubspec.lock` 依赖锁定与本地数据目录结构；沿用仓库正式发布密钥签名，可直接覆盖安装旧版，无需删书或清除数据。
+
 ## v4.2.3 — WebDAV 同步删除墓碑闭环、云端离线书管理重构与批量操作栏布局修复（构建 350）
 
 > 本次 `android-v4.2.3` 为 **Android 端独立修复发布**；Windows / macOS 桌面客户端未做发布变更，桌面端用户请继续使用 `v4.1.1`。
