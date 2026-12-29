@@ -427,6 +427,8 @@ void main() {
       expect((pager.currentPageId as dynamic).pageIndex, 2);
       await tester.tap(find.byTooltip('阅读设置'));
       await tester.pumpAndSettle();
+      await tester.tap(find.text('排版字体'));
+      await tester.pumpAndSettle();
       expect(find.text('桌面阅读栏数'), findsOneWidget);
       tester.state<NavigatorState>(find.byType(Navigator).first).pop();
       await tester.pumpAndSettle();
@@ -807,6 +809,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byTooltip('退出阅读全屏'), findsOneWidget);
       await tester.tap(find.text('排版设置'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('排版字体'));
       await tester.pumpAndSettle();
       expect(find.text('桌面阅读栏数'), findsOneWidget);
       tester.state<NavigatorState>(find.byType(Navigator).first).pop();
