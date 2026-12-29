@@ -26,6 +26,33 @@ class AppDelegate: FlutterAppDelegate {
     NSApp.windows.compactMap { $0 as? MainFlutterWindow }.first
   }
 
+  /// 提供 macOS Dock 图标右键快捷入口，与 Android 图标长按快捷方式对齐
+  override func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+    let menu = NSMenu(title: "番茄Reader")
+    let entries: [(String, String)] = [
+      ("继续上次阅读", "continueReading"),
+      ("继续上次听书", "continueListening"),
+      ("打开笔记工作台", "notes"),
+      ("导入本地小说…", "import"),
+    ]
+    for (title, command) in entries {
+      let item = NSMenuItem(
+        title: title,
+        action: #selector(handleDockCommand(_:)),
+        keyEquivalent: ""
+      )
+      item.target = self
+      item.representedObject = command
+      menu.addItem(item)
+    }
+    return menu
+  }
+
+  @objc private func handleDockCommand(_ sender: NSMenuItem) {
+    guard let command = sender.representedObject as? String else { return }
+    mainReaderWindow?.readerPlatform?.sendDesktopCommand(command)
+  }
+
   override func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     if ReaderNativeTestHost.isRunning { return .terminateNow }
     guard !quitPending, let bridge = mainReaderWindow?.readerPlatform else {

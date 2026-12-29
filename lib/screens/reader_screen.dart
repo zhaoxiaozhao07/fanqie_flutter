@@ -1630,6 +1630,7 @@ class _ReaderScreenState extends State<ReaderScreen>
                       '${mod}G / ${modShift}G / F3': '下一处 / 上一处正文匹配',
                       '$mod[ / $mod]': '后退 / 前进到阅读位置',
                       '${mod}D': '添加 / 移除书签',
+                      '${mod}R / ${modShift}R': '继续上次阅读 / 听书',
                       '$mod+ / $mod− / ${mod}0': '增大 / 缩小 / 重置字号',
                       '$mod,': '阅读设置',
                       'F11 / Esc': '切换 / 退出沉浸阅读',

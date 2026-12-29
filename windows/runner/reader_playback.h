@@ -23,7 +23,8 @@ class ReaderPlayback : public std::enable_shared_from_this<ReaderPlayback> {
       std::function<void(const std::string&, const flutter::EncodableMap&)>;
   using PostMainCallback = std::function<void(std::function<void()>)>;
 
-  ReaderPlayback(PostMainCallback post_main, EmitCallback emit);
+  ReaderPlayback(PostMainCallback post_main, EmitCallback emit,
+                 HWND hwnd = nullptr);
   ~ReaderPlayback();
 
   static bool HasOutputDevice();
@@ -69,10 +70,16 @@ class ReaderPlayback : public std::enable_shared_from_this<ReaderPlayback> {
   bool SetVolume(double value);
   bool SetPlaybackRate(double rate, bool preserve_pitch = true);
   bool SetDeadline(int64_t milliseconds);
+  flutter::EncodableMap SeekAudio(std::optional<int64_t> position_ms,
+                                  std::optional<int64_t> delta_ms);
   flutter::EncodableMap AudioPosition();
   flutter::EncodableMap PlaybackState();
   void UpdateMedia(const std::string& title, const std::string& subtitle,
-                   bool playing, bool active);
+                   bool playing, bool active,
+                   bool has_cover_path = false,
+                   const std::optional<std::string>& cover_path = std::nullopt,
+                   std::optional<int64_t> duration_ms = std::nullopt,
+                   std::optional<int64_t> position_ms = std::nullopt);
   void Release();
 
   // 响应系统多媒体按键事件。
@@ -114,9 +121,18 @@ class ReaderPlayback : public std::enable_shared_from_this<ReaderPlayback> {
   int64_t QueryActiveDurationMs() const;
   bool IsActiveEnginePlaying() const;
 
+  void EnsureSmtcInitialized();
+  void SyncSmtc();
+  void TeardownSmtc();
+  void LoadCoverAsync(const std::optional<std::string>& cover_path);
+
+  struct SmtcState;
+
   PostMainCallback post_main_;
   EmitCallback emit_;
+  HWND hwnd_ = nullptr;
   bool mf_started_ = false;
+  std::unique_ptr<SmtcState> smtc_;
 
   mutable std::mutex mutex_;
   std::string current_id_;
@@ -133,6 +149,12 @@ class ReaderPlayback : public std::enable_shared_from_this<ReaderPlayback> {
   uint64_t sleep_generation_ = 0;
   bool media_active_ = false;
   bool media_playing_ = false;
+  std::string media_title_;
+  std::string media_subtitle_;
+  std::string media_cover_path_;
+  uint64_t cover_load_generation_ = 0;
+  int64_t metadata_duration_ms_ = 0;
+  int64_t metadata_position_ms_ = 0;
   HANDLE speech_stop_event_ = nullptr;
 
   // 以下 IMFMediaEngine 槽位仅在 Win32 主线程操作。

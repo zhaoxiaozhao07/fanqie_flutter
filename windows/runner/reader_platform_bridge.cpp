@@ -163,6 +163,20 @@ int64_t Int64Arg(const flutter::EncodableMap& args, const char* key,
   return fallback;
 }
 
+std::optional<int64_t> OptionalInt64Arg(const flutter::EncodableMap& args,
+                                        const char* key) {
+  const auto* value = FindArg(args, key);
+  if (value == nullptr) return std::nullopt;
+  if (std::holds_alternative<int64_t>(*value)) return std::get<int64_t>(*value);
+  if (std::holds_alternative<int32_t>(*value)) {
+    return static_cast<int64_t>(std::get<int32_t>(*value));
+  }
+  if (std::holds_alternative<double>(*value)) {
+    return static_cast<int64_t>(std::get<double>(*value));
+  }
+  return std::nullopt;
+}
+
 bool BoolArg(const flutter::EncodableMap& args, const char* key,
              bool fallback = false) {
   const auto* value = FindArg(args, key);
@@ -229,13 +243,15 @@ ReaderPlatformBridge::ReaderPlatformBridge(
       messenger, "com.fanqie.fanqie_flutter/download",
       &flutter::StandardMethodCodec::GetInstance());
   playback_ = std::make_shared<ReaderPlayback>(
-      post_main_, [this](const std::string& method,
-                         const flutter::EncodableMap& payload) {
+      post_main_,
+      [this](const std::string& method,
+             const flutter::EncodableMap& payload) {
         if (channel_ != nullptr) {
           channel_->InvokeMethod(
               method, std::make_unique<flutter::EncodableValue>(payload));
         }
-      });
+      },
+      task_hwnd);
   sqlite_ = std::make_unique<ReaderSqliteBridge>(messenger, post_main_);
   channel_->SetMethodCallHandler([this](const auto& call, auto result) {
     HandleMethodCall(call, std::move(result));
@@ -684,6 +700,12 @@ void ReaderPlatformBridge::HandleMethodCall(
         playback_->SetVolume(DoubleArg(args, "volume", 1.0))));
     return;
   }
+  if (method == "seekAudio") {
+    result->Success(flutter::EncodableValue(playback_->SeekAudio(
+        OptionalInt64Arg(args, "positionMs"),
+        OptionalInt64Arg(args, "deltaMs"))));
+    return;
+  }
   if (method == "setSleepDeadline") {
     result->Success(flutter::EncodableValue(
         playback_->SetDeadline(Int64Arg(args, "milliseconds", 0))));
@@ -694,10 +716,13 @@ void ReaderPlatformBridge::HandleMethodCall(
     return;
   }
   if (method == "updateMediaPlaybackState") {
-    playback_->UpdateMedia(StringArg(args, "title"),
-                           StringArg(args, "subtitle"),
-                           BoolArg(args, "isPlaying", false),
-                           BoolArg(args, "isActive", false));
+    const bool has_cover = FindArg(args, "coverPath") != nullptr;
+    playback_->UpdateMedia(
+        StringArg(args, "title"), StringArg(args, "subtitle"),
+        BoolArg(args, "isPlaying", false), BoolArg(args, "isActive", false),
+        has_cover, OptionalStringArg(args, "coverPath"),
+        OptionalInt64Arg(args, "durationMs"),
+        OptionalInt64Arg(args, "positionMs"));
     result->Success(flutter::EncodableValue(true));
     return;
   }

@@ -25,6 +25,12 @@ class _DesktopShortcutsState extends State<DesktopShortcuts> {
         'findPrevious',
     SingleActivator(LogicalKeyboardKey.keyO, meta: true): 'import',
     SingleActivator(LogicalKeyboardKey.keyO, control: true): 'import',
+    SingleActivator(LogicalKeyboardKey.keyR, meta: true): 'continueReading',
+    SingleActivator(LogicalKeyboardKey.keyR, control: true): 'continueReading',
+    SingleActivator(LogicalKeyboardKey.keyR, meta: true, shift: true):
+        'continueListening',
+    SingleActivator(LogicalKeyboardKey.keyR, control: true, shift: true):
+        'continueListening',
     SingleActivator(LogicalKeyboardKey.comma, meta: true): 'settings',
     SingleActivator(LogicalKeyboardKey.comma, control: true): 'settings',
     SingleActivator(LogicalKeyboardKey.equal, meta: true): 'fontIncrease',

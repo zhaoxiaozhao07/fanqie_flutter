@@ -1,6 +1,7 @@
 #include "reader_playback.h"
 
 #include <ShlObj.h>
+#include <SystemMediaTransportControlsInterop.h>
 #include <audioclient.h>
 #include <bcrypt.h>
 #include <mfapi.h>
@@ -8,10 +9,16 @@
 #include <mfreadwrite.h>
 #include <mmsystem.h>
 #include <oleauto.h>
+#include <roapi.h>
 #include <sapi.h>
+#include <shcore.h>
 #include <shlwapi.h>
 #include <wincrypt.h>
+#include <windows.media.h>
+#include <windows.storage.streams.h>
 #include <wrl/client.h>
+#include <wrl/event.h>
+#include <wrl/wrappers/corewrappers.h>
 
 #include <algorithm>
 #include <chrono>
@@ -24,8 +31,10 @@
 namespace {
 
 constexpr uint64_t kMaxAudioBytes = 16ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMaxCoverBytes = 8ULL * 1024ULL * 1024ULL;
 constexpr size_t kMaxSecretBytes = 8192;
 constexpr size_t kMaxSecretKeyBytes = 256;
+constexpr int64_t kTicksPerMillisecond = 10000LL;
 
 std::string WideToUtf8(const std::wstring& value) {
   if (value.empty()) return std::string();
@@ -440,10 +449,93 @@ std::vector<VoiceEntry> EnumerateSapiVoices() {
   return list;
 }
 
+std::wstring TrimAndTruncateWide(const std::string& utf8, size_t max_chars) {
+  std::wstring wide = Utf8ToWide(utf8);
+  if (wide.size() > max_chars) {
+    wide.resize(max_chars);
+  }
+  return wide;
+}
+
+std::string TrimAsciiWhitespace(std::string value) {
+  while (!value.empty() &&
+         std::isspace(static_cast<unsigned char>(value.front()))) {
+    value.erase(value.begin());
+  }
+  while (!value.empty() &&
+         std::isspace(static_cast<unsigned char>(value.back()))) {
+    value.pop_back();
+  }
+  return value;
+}
+
+bool ReadCoverBytes(const std::wstring& path, std::vector<uint8_t>* bytes_out) {
+  if (path.empty() || bytes_out == nullptr) return false;
+  const DWORD attrs = GetFileAttributesW(path.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES ||
+      (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+      (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    return false;
+  }
+  HANDLE handle = CreateFileW(
+      path.c_str(), GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+      nullptr);
+  if (handle == INVALID_HANDLE_VALUE) return false;
+  BY_HANDLE_FILE_INFORMATION info{};
+  LARGE_INTEGER size{};
+  const bool valid_meta =
+      GetFileInformationByHandle(handle, &info) != 0 &&
+      (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+      (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+      GetFileSizeEx(handle, &size) != 0 && size.QuadPart > 0 &&
+      static_cast<uint64_t>(size.QuadPart) <= kMaxCoverBytes;
+  if (!valid_meta) {
+    CloseHandle(handle);
+    return false;
+  }
+  std::vector<uint8_t> buf(static_cast<size_t>(size.QuadPart));
+  size_t total = 0;
+  while (total < buf.size()) {
+    DWORD chunk = 0;
+    const DWORD to_read = static_cast<DWORD>(
+        std::min<size_t>(buf.size() - total, 64 * 1024));
+    if (!ReadFile(handle, buf.data() + total, to_read, &chunk, nullptr) ||
+        chunk == 0) {
+      CloseHandle(handle);
+      return false;
+    }
+    total += chunk;
+  }
+  CloseHandle(handle);
+  *bytes_out = std::move(buf);
+  return true;
+}
+
 }  // namespace
 
-ReaderPlayback::ReaderPlayback(PostMainCallback post_main, EmitCallback emit)
-    : post_main_(std::move(post_main)), emit_(std::move(emit)) {
+struct ReaderPlayback::SmtcState {
+  bool ro_initialized = false;
+  Microsoft::WRL::ComPtr<ABI::Windows::Media::ISystemMediaTransportControls>
+      controls;
+  Microsoft::WRL::ComPtr<ABI::Windows::Media::ISystemMediaTransportControls2>
+      controls2;
+  Microsoft::WRL::ComPtr<
+      ABI::Windows::Storage::Streams::IRandomAccessStreamReference>
+      thumbnail;
+  EventRegistrationToken button_token{};
+  bool button_subscribed = false;
+  EventRegistrationToken position_token{};
+  bool position_subscribed = false;
+};
+
+ReaderPlayback::ReaderPlayback(PostMainCallback post_main, EmitCallback emit,
+                               HWND hwnd)
+    : post_main_(std::move(post_main)),
+      emit_(std::move(emit)),
+      hwnd_(hwnd),
+      smtc_(std::make_unique<SmtcState>()) {
   speech_stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   if (SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET))) {
     mf_started_ = true;
@@ -452,6 +544,11 @@ ReaderPlayback::ReaderPlayback(PostMainCallback post_main, EmitCallback emit)
 
 ReaderPlayback::~ReaderPlayback() {
   Release();
+  TeardownSmtc();
+  if (smtc_ != nullptr && smtc_->ro_initialized) {
+    RoUninitialize();
+    smtc_->ro_initialized = false;
+  }
   if (mf_started_) {
     MFShutdown();
     mf_started_ = false;
@@ -1239,6 +1336,11 @@ void ReaderPlayback::CommitTransition(uint64_t transition_gen,
 
   if (SUCCEEDED(active_slot_->engine->Play())) {
     ApplyRateToSlot(active_slot_, cur_rate);
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      metadata_position_ms_ = 0;
+    }
+    SyncSmtc();
     flutter::EncodableMap payload;
     payload[flutter::EncodableValue("completedId")] =
         flutter::EncodableValue(completed_id);
@@ -1338,6 +1440,7 @@ void ReaderPlayback::OnEngineEventMain(uint64_t slot_id, DWORD event,
           return;
         }
         ApplyRateToSlot(active_slot_, cur_rate);
+        SyncSmtc();
       }
     }
     return;
@@ -1346,6 +1449,7 @@ void ReaderPlayback::OnEngineEventMain(uint64_t slot_id, DWORD event,
   if (event == MF_MEDIA_ENGINE_EVENT_PLAYING) {
     ApplyVolumeToSlot(active_slot_, cur_vol);
     ApplyRateToSlot(active_slot_, cur_rate);
+    SyncSmtc();
     return;
   }
 
@@ -1436,6 +1540,7 @@ bool ReaderPlayback::PauseAudio(const std::optional<std::string>& id) {
     std::lock_guard<std::mutex> lock(mutex_);
     paused_ = true;
   }
+  SyncSmtc();
   return true;
 }
 
@@ -1462,11 +1567,13 @@ bool ReaderPlayback::ResumeAudio(const std::optional<std::string>& id) {
     const HRESULT hr = active_slot_->engine->Play();
     if (SUCCEEDED(hr)) {
       ApplyRateToSlot(active_slot_, cur_rate);
+      SyncSmtc();
       return true;
     }
     return false;
   }
   active_slot_->start_requested = true;
+  SyncSmtc();
   return true;
 }
 
@@ -1495,7 +1602,63 @@ bool ReaderPlayback::SetPlaybackRate(double rate, bool preserve_pitch) {
   ApplyRateToSlot(active_slot_, clamped);
   ApplyRateToSlot(next_slot_, clamped);
   ApplyRateToSlot(pending_transition_slot_, clamped);
+  SyncSmtc();
   return true;
+}
+
+flutter::EncodableMap ReaderPlayback::SeekAudio(
+    std::optional<int64_t> position_ms, std::optional<int64_t> delta_ms) {
+  flutter::EncodableMap failed;
+  failed[flutter::EncodableValue("ok")] = flutter::EncodableValue(false);
+
+  bool is_nat = false;
+  std::string cur_id;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    is_nat = native_;
+    cur_id = current_id_;
+  }
+  if (is_nat || cur_id.empty() || active_slot_ == nullptr ||
+      active_slot_->engine == nullptr) {
+    return failed;
+  }
+
+  const int64_t dur_ms = QueryActiveDurationMs();
+  if (dur_ms <= 0) {
+    return failed;
+  }
+  const int64_t cur_ms = QueryActivePositionMs();
+  int64_t raw_target = cur_ms;
+  if (position_ms.has_value()) {
+    raw_target = *position_ms;
+  } else if (delta_ms.has_value()) {
+    raw_target = cur_ms + *delta_ms;
+  }
+  const int64_t max_seek = std::max<int64_t>(0, dur_ms - 80);
+  const int64_t target_ms = std::clamp<int64_t>(raw_target, 0, max_seek);
+
+  if (active_slot_->can_play) {
+    const HRESULT hr = active_slot_->engine->SetCurrentTime(
+        static_cast<double>(target_ms) / 1000.0);
+    if (FAILED(hr)) {
+      return failed;
+    }
+  } else {
+    active_slot_->start_position_ms = target_ms;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    metadata_position_ms_ = target_ms;
+  }
+  SyncSmtc();
+
+  flutter::EncodableMap out;
+  out[flutter::EncodableValue("ok")] = flutter::EncodableValue(true);
+  out[flutter::EncodableValue("positionMs")] =
+      flutter::EncodableValue(target_ms);
+  out[flutter::EncodableValue("durationMs")] = flutter::EncodableValue(dur_ms);
+  return out;
 }
 
 bool ReaderPlayback::SetDeadline(int64_t milliseconds) {
@@ -1593,20 +1756,413 @@ flutter::EncodableMap ReaderPlayback::PlaybackState() {
   return state;
 }
 
-void ReaderPlayback::UpdateMedia(const std::string& title,
-                                 const std::string& subtitle, bool playing,
-                                 bool active) {
-  (void)title;
-  (void)subtitle;
-  std::lock_guard<std::mutex> lock(mutex_);
-  media_active_ = active;
-  media_playing_ = active && playing;
+void ReaderPlayback::EnsureSmtcInitialized() {
+  if (smtc_ == nullptr || smtc_->controls != nullptr) return;
+  if (hwnd_ == nullptr || !IsWindow(hwnd_)) return;
+
+  if (!smtc_->ro_initialized) {
+    const HRESULT ro_hr = RoInitialize(RO_INIT_SINGLETHREADED);
+    if (ro_hr == S_OK || ro_hr == S_FALSE) {
+      smtc_->ro_initialized = true;
+    } else if (ro_hr != RPC_E_CHANGED_MODE) {
+      return;
+    }
+  }
+
+  Microsoft::WRL::ComPtr<ISystemMediaTransportControlsInterop> interop;
+  HRESULT hr = RoGetActivationFactory(
+      Microsoft::WRL::Wrappers::HStringReference(
+          RuntimeClass_Windows_Media_SystemMediaTransportControls)
+          .Get(),
+      IID_PPV_ARGS(&interop));
+  if (FAILED(hr) || interop == nullptr) return;
+
+  Microsoft::WRL::ComPtr<ABI::Windows::Media::ISystemMediaTransportControls>
+      controls;
+  hr = interop->GetForWindow(hwnd_, IID_PPV_ARGS(&controls));
+  if (FAILED(hr) || controls == nullptr) return;
+
+  smtc_->controls = controls;
+  controls.As(&smtc_->controls2);
+
+  const auto weak_self = weak_from_this();
+  using ButtonHandler = ABI::Windows::Foundation::ITypedEventHandler<
+      ABI::Windows::Media::SystemMediaTransportControls*,
+      ABI::Windows::Media::SystemMediaTransportControlsButtonPressedEventArgs*>;
+  auto button_cb = Microsoft::WRL::Callback<ButtonHandler>(
+      [weak_self](
+          ABI::Windows::Media::ISystemMediaTransportControls*,
+          ABI::Windows::Media::
+              ISystemMediaTransportControlsButtonPressedEventArgs* args)
+          -> HRESULT {
+        if (args == nullptr) return S_OK;
+        ABI::Windows::Media::SystemMediaTransportControlsButton button{};
+        if (FAILED(args->get_Button(&button))) return S_OK;
+        const char* method = nullptr;
+        switch (button) {
+          case ABI::Windows::Media::SystemMediaTransportControlsButton_Play:
+            method = "onMediaPlay";
+            break;
+          case ABI::Windows::Media::SystemMediaTransportControlsButton_Pause:
+            method = "onMediaPause";
+            break;
+          case ABI::Windows::Media::SystemMediaTransportControlsButton_Next:
+            method = "onMediaNext";
+            break;
+          case ABI::Windows::Media::SystemMediaTransportControlsButton_Previous:
+            method = "onMediaPrev";
+            break;
+          case ABI::Windows::Media::SystemMediaTransportControlsButton_Stop:
+            method = "onMediaStop";
+            break;
+          default:
+            break;
+        }
+        if (method == nullptr) return S_OK;
+        if (auto self = weak_self.lock()) {
+          const std::string event_name(method);
+          self->post_main_([self, event_name] {
+            bool active = false;
+            {
+              std::lock_guard<std::mutex> lock(self->mutex_);
+              active = self->media_active_;
+            }
+            if (active) {
+              self->emit_(event_name, flutter::EncodableMap());
+            }
+          });
+        }
+        return S_OK;
+      });
+  if (SUCCEEDED(smtc_->controls->add_ButtonPressed(button_cb.Get(),
+                                                   &smtc_->button_token))) {
+    smtc_->button_subscribed = true;
+  }
+
+  if (smtc_->controls2 != nullptr) {
+    using PositionHandler = ABI::Windows::Foundation::ITypedEventHandler<
+        ABI::Windows::Media::SystemMediaTransportControls*,
+        ABI::Windows::Media::PlaybackPositionChangeRequestedEventArgs*>;
+    auto position_cb = Microsoft::WRL::Callback<PositionHandler>(
+        [weak_self](
+            ABI::Windows::Media::ISystemMediaTransportControls*,
+            ABI::Windows::Media::IPlaybackPositionChangeRequestedEventArgs*
+                args) -> HRESULT {
+          if (args == nullptr) return S_OK;
+          ABI::Windows::Foundation::TimeSpan requested{};
+          if (FAILED(args->get_RequestedPlaybackPosition(&requested))) {
+            return S_OK;
+          }
+          const int64_t target_ms =
+              std::max<int64_t>(0, requested.Duration / kTicksPerMillisecond);
+          if (auto self = weak_self.lock()) {
+            self->post_main_([self, target_ms] {
+              bool active = false;
+              std::string cur_id;
+              {
+                std::lock_guard<std::mutex> lock(self->mutex_);
+                active = self->media_active_;
+                cur_id = self->current_id_;
+              }
+              if (!active) return;
+              const flutter::EncodableMap res =
+                  self->SeekAudio(target_ms, std::nullopt);
+              const auto ok_it = res.find(flutter::EncodableValue("ok"));
+              if (ok_it != res.end() &&
+                  std::holds_alternative<bool>(ok_it->second) &&
+                  std::get<bool>(ok_it->second)) {
+                int64_t actual_ms = target_ms;
+                const auto pos_it =
+                    res.find(flutter::EncodableValue("positionMs"));
+                if (pos_it != res.end() &&
+                    std::holds_alternative<int64_t>(pos_it->second)) {
+                  actual_ms = std::get<int64_t>(pos_it->second);
+                }
+                flutter::EncodableMap payload;
+                payload[flutter::EncodableValue("id")] =
+                    cur_id.empty() ? flutter::EncodableValue()
+                                   : flutter::EncodableValue(cur_id);
+                payload[flutter::EncodableValue("positionMs")] =
+                    flutter::EncodableValue(actual_ms);
+                self->emit_("onAudioSeeked", payload);
+              }
+            });
+          }
+          return S_OK;
+        });
+    if (SUCCEEDED(smtc_->controls2->add_PlaybackPositionChangeRequested(
+            position_cb.Get(), &smtc_->position_token))) {
+      smtc_->position_subscribed = true;
+    }
+  }
+}
+
+void ReaderPlayback::TeardownSmtc() {
+  if (smtc_ == nullptr) return;
+  if (smtc_->controls != nullptr) {
+    if (smtc_->button_subscribed) {
+      smtc_->controls->remove_ButtonPressed(smtc_->button_token);
+      smtc_->button_subscribed = false;
+    }
+    if (smtc_->controls2 != nullptr && smtc_->position_subscribed) {
+      smtc_->controls2->remove_PlaybackPositionChangeRequested(
+          smtc_->position_token);
+      smtc_->position_subscribed = false;
+    }
+    Microsoft::WRL::ComPtr<
+        ABI::Windows::Media::ISystemMediaTransportControlsDisplayUpdater>
+        updater;
+    if (SUCCEEDED(smtc_->controls->get_DisplayUpdater(&updater)) &&
+        updater != nullptr) {
+      updater->ClearAll();
+      updater->Update();
+    }
+    smtc_->controls->put_PlaybackStatus(
+        ABI::Windows::Media::MediaPlaybackStatus_Stopped);
+    smtc_->controls->put_IsEnabled(FALSE);
+  }
+  smtc_->thumbnail.Reset();
+  smtc_->controls2.Reset();
+  smtc_->controls.Reset();
+}
+
+void ReaderPlayback::LoadCoverAsync(
+    const std::optional<std::string>& cover_path) {
+  const std::string clean =
+      cover_path.has_value() ? TrimAsciiWhitespace(*cover_path) : std::string();
+  uint64_t gen = 0;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (clean == media_cover_path_) return;
+    media_cover_path_ = clean;
+    gen = ++cover_load_generation_;
+  }
+  if (clean.empty()) {
+    if (smtc_ != nullptr) {
+      smtc_->thumbnail.Reset();
+    }
+    return;
+  }
+  if (smtc_ != nullptr) {
+    smtc_->thumbnail.Reset();
+  }
+  const std::wstring wide_path = Utf8ToWide(clean);
+  if (wide_path.empty()) return;
+
+  const auto weak_self = weak_from_this();
+  std::thread([weak_self, gen, clean, wide_path] {
+    std::vector<uint8_t> bytes;
+    const bool ok = ReadCoverBytes(wide_path, &bytes);
+    auto self = weak_self.lock();
+    if (self == nullptr) return;
+    self->post_main_([self, gen, clean, bytes = std::move(bytes), ok] {
+      {
+        std::lock_guard<std::mutex> lock(self->mutex_);
+        if (self->cover_load_generation_ != gen ||
+            self->media_cover_path_ != clean) {
+          return;
+        }
+      }
+      if (self->smtc_ == nullptr) return;
+      self->smtc_->thumbnail.Reset();
+      if (ok && !bytes.empty() && bytes.size() <= kMaxCoverBytes) {
+        self->EnsureSmtcInitialized();
+        if (self->smtc_->controls != nullptr) {
+          Microsoft::WRL::ComPtr<IStream> mem_stream;
+          mem_stream.Attach(SHCreateMemStream(
+              bytes.data(), static_cast<UINT>(bytes.size())));
+          if (mem_stream != nullptr) {
+            Microsoft::WRL::ComPtr<
+                ABI::Windows::Storage::Streams::IRandomAccessStream>
+                ras;
+            if (SUCCEEDED(CreateRandomAccessStreamOverStream(
+                    mem_stream.Get(), BSOS_DEFAULT, IID_PPV_ARGS(&ras))) &&
+                ras != nullptr) {
+              Microsoft::WRL::ComPtr<
+                  ABI::Windows::Storage::Streams::
+                      IRandomAccessStreamReferenceStatics>
+                  statics;
+              if (SUCCEEDED(RoGetActivationFactory(
+                      Microsoft::WRL::Wrappers::HStringReference(
+                          RuntimeClass_Windows_Storage_Streams_RandomAccessStreamReference)
+                          .Get(),
+                      IID_PPV_ARGS(&statics))) &&
+                  statics != nullptr) {
+                Microsoft::WRL::ComPtr<
+                    ABI::Windows::Storage::Streams::IRandomAccessStreamReference>
+                    thumb_ref;
+                if (SUCCEEDED(
+                        statics->CreateFromStream(ras.Get(), &thumb_ref)) &&
+                    thumb_ref != nullptr) {
+                  self->smtc_->thumbnail = std::move(thumb_ref);
+                }
+              }
+            }
+          }
+        }
+      }
+      self->SyncSmtc();
+    });
+  }).detach();
+}
+
+void ReaderPlayback::SyncSmtc() {
+  if (smtc_ == nullptr) return;
+  bool active = false;
+  bool playing = false;
+  bool is_nat = false;
+  double cur_rate = 1.0;
+  std::string title;
+  std::string subtitle;
+  int64_t meta_dur = 0;
+  int64_t meta_pos = 0;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    active = media_active_;
+    playing = media_playing_;
+    is_nat = native_;
+    cur_rate = playback_rate_;
+    title = media_title_;
+    subtitle = media_subtitle_;
+    meta_dur = metadata_duration_ms_;
+    meta_pos = metadata_position_ms_;
+  }
+
+  if (!active) {
+    if (smtc_->controls != nullptr) {
+      Microsoft::WRL::ComPtr<
+          ABI::Windows::Media::ISystemMediaTransportControlsDisplayUpdater>
+          updater;
+      if (SUCCEEDED(smtc_->controls->get_DisplayUpdater(&updater)) &&
+          updater != nullptr) {
+        updater->ClearAll();
+        updater->Update();
+      }
+      smtc_->controls->put_PlaybackStatus(
+          ABI::Windows::Media::MediaPlaybackStatus_Stopped);
+      smtc_->controls->put_IsEnabled(FALSE);
+    }
+    return;
+  }
+
+  EnsureSmtcInitialized();
+  if (smtc_->controls == nullptr) return;
+
+  smtc_->controls->put_IsEnabled(TRUE);
+  smtc_->controls->put_IsPlayEnabled(TRUE);
+  smtc_->controls->put_IsPauseEnabled(TRUE);
+  smtc_->controls->put_IsNextEnabled(TRUE);
+  smtc_->controls->put_IsPreviousEnabled(TRUE);
+  smtc_->controls->put_IsStopEnabled(TRUE);
+  smtc_->controls->put_PlaybackStatus(
+      playing ? ABI::Windows::Media::MediaPlaybackStatus_Playing
+              : ABI::Windows::Media::MediaPlaybackStatus_Paused);
+
+  Microsoft::WRL::ComPtr<
+      ABI::Windows::Media::ISystemMediaTransportControlsDisplayUpdater>
+      updater;
+  if (SUCCEEDED(smtc_->controls->get_DisplayUpdater(&updater)) &&
+      updater != nullptr) {
+    updater->put_Type(ABI::Windows::Media::MediaPlaybackType_Music);
+    Microsoft::WRL::ComPtr<ABI::Windows::Media::IMusicDisplayProperties> music;
+    if (SUCCEEDED(updater->get_MusicProperties(&music)) && music != nullptr) {
+      const std::wstring wide_title =
+          TrimAndTruncateWide(title.empty() ? "听书" : title, 256);
+      const std::wstring wide_subtitle = TrimAndTruncateWide(subtitle, 256);
+      music->put_Title(
+          Microsoft::WRL::Wrappers::HStringReference(wide_title.c_str()).Get());
+      music->put_Artist(
+          Microsoft::WRL::Wrappers::HStringReference(wide_subtitle.c_str())
+              .Get());
+    }
+    updater->put_Thumbnail(smtc_->thumbnail.Get());
+    updater->Update();
+  }
+
+  if (smtc_->controls2 != nullptr) {
+    const int64_t live_dur = is_nat ? 0LL : QueryActiveDurationMs();
+    const int64_t live_pos = is_nat ? 0LL : QueryActivePositionMs();
+    const int64_t effective_dur = live_dur > 0 ? live_dur : meta_dur;
+    const int64_t effective_pos =
+        live_dur > 0 ? std::clamp<int64_t>(live_pos, 0, live_dur)
+                     : std::max<int64_t>(0, meta_pos);
+
+    smtc_->controls2->put_PlaybackRate(playing ? cur_rate : 0.0);
+    if (effective_dur > 0) {
+      Microsoft::WRL::ComPtr<IInspectable> inspectable;
+      if (SUCCEEDED(RoActivateInstance(
+              Microsoft::WRL::Wrappers::HStringReference(
+                  RuntimeClass_Windows_Media_SystemMediaTransportControlsTimelineProperties)
+                  .Get(),
+              &inspectable)) &&
+          inspectable != nullptr) {
+        Microsoft::WRL::ComPtr<
+            ABI::Windows::Media::
+                ISystemMediaTransportControlsTimelineProperties>
+            timeline;
+        if (SUCCEEDED(inspectable.As(&timeline)) && timeline != nullptr) {
+          const int64_t clamped_pos =
+              std::clamp<int64_t>(effective_pos, 0, effective_dur);
+          ABI::Windows::Foundation::TimeSpan zero{0};
+          ABI::Windows::Foundation::TimeSpan end_ts{
+              effective_dur * kTicksPerMillisecond};
+          ABI::Windows::Foundation::TimeSpan pos_ts{
+              clamped_pos * kTicksPerMillisecond};
+          timeline->put_StartTime(zero);
+          timeline->put_MinSeekTime(zero);
+          timeline->put_EndTime(end_ts);
+          timeline->put_MaxSeekTime(end_ts);
+          timeline->put_Position(pos_ts);
+          smtc_->controls2->UpdateTimelineProperties(timeline.Get());
+        }
+      }
+    }
+  }
+}
+
+void ReaderPlayback::UpdateMedia(
+    const std::string& title, const std::string& subtitle, bool playing,
+    bool active, bool has_cover_path,
+    const std::optional<std::string>& cover_path,
+    std::optional<int64_t> duration_ms, std::optional<int64_t> position_ms) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    media_active_ = active;
+    media_playing_ = active && playing;
+    media_title_ = title;
+    media_subtitle_ = subtitle;
+    if (!active) {
+      metadata_duration_ms_ = 0;
+      metadata_position_ms_ = 0;
+      media_cover_path_.clear();
+      ++cover_load_generation_;
+    } else {
+      if (duration_ms.has_value() && *duration_ms >= 0) {
+        metadata_duration_ms_ = *duration_ms;
+      }
+      if (position_ms.has_value() && *position_ms >= 0) {
+        metadata_position_ms_ = *position_ms;
+      }
+    }
+  }
+  if (!active) {
+    if (smtc_ != nullptr) {
+      smtc_->thumbnail.Reset();
+    }
+    SyncSmtc();
+    return;
+  }
+  if (has_cover_path) {
+    LoadCoverAsync(cover_path);
+  }
+  SyncSmtc();
 }
 
 void ReaderPlayback::Release() {
   Stop();
   SetDeadline(0);
   UpdateMedia("", "", false, false);
+  TeardownSmtc();
 }
 
 bool ReaderPlayback::HandleAppCommand(LPARAM lparam) {

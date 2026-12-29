@@ -232,6 +232,12 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
         Navigator.of(context).popUntil((route) => route.isFirst);
         _select(3);
         return true;
+      case 'continueReading':
+        unawaited(_executeShortcutAction('continue_reading', null));
+        return true;
+      case 'continueListening':
+        unawaited(_executeShortcutAction('continue_listening', null));
+        return true;
       default:
         return false;
     }

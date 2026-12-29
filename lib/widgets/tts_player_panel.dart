@@ -639,11 +639,13 @@ class TtsPlayerPanel extends StatelessWidget {
                             setModalState(() => speechRate = v);
                           },
                         ),
-                        if (ReaderPlatform.isAndroid) ...[
+                        if (ReaderPlatform.capabilities.mediaPlayback) ...[
                           const SizedBox(height: 8),
                           Text(
-                            '蓝牙 / 线控「上/下一曲」键行为',
-                            style: TextStyle(
+                            ReaderPlatform.isDesktop
+                                ? '系统媒体键「上/下一曲」行为'
+                                : '蓝牙 / 线控「上/下一曲」键行为',
+                            style: const TextStyle(
                               fontSize: 13,
                               fontWeight: FontWeight.bold,
                             ),

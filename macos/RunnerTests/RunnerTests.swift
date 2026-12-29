@@ -1,5 +1,6 @@
 import Cocoa
 import FlutterMacOS
+import MediaPlayer
 import XCTest
 import AVFoundation
 import Darwin
@@ -1476,6 +1477,77 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(transitionEvent?.1["completedId"] as? String, "immersive:seg1")
     XCTAssertEqual(transitionEvent?.1["startedId"] as? String, "immersive:seg2")
     XCTAssertFalse(events.contains(where: { $0.0 == "onAudioComplete" && ($0.1["id"] as? String) == "immersive:seg1" }))
+    playback.release()
+  }
+
+  func testSeekAudioClampingAndNowPlayingCoverAndTimelineMetadata() throws {
+    let playback = ReaderPlayback(roots: [directory], mediaControls: false,
+      observeOutputChanges: false) { _, _ in }
+
+    // 未播放音频时 seekAudio 应安全返回 ok=false
+    let idleSeek = playback.seekAudio(positionMs: 1000, deltaMs: nil)
+    XCTAssertEqual(idleSeek["ok"] as? Bool, false)
+
+    // 构造 1x1 有效 PNG 封面文件与符号链接，验证封面加载与安全拦截
+    let pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aU7cAAAAASUVORK5CYII="
+    let pngData = try XCTUnwrap(Data(base64Encoded: pngBase64))
+    let coverFile = try file("book_cover.png", pngData)
+    let coverLink = directory.appendingPathComponent("cover_link.png")
+    try FileManager.default.createSymbolicLink(at: coverLink, withDestinationURL: coverFile)
+
+    XCTAssertNotNil(ReaderPlayback.loadCoverImage(at: coverFile.path))
+    XCTAssertNil(ReaderPlayback.loadCoverImage(at: coverLink.path))
+    XCTAssertNil(ReaderPlayback.loadCoverImage(at: directory.appendingPathComponent("absent.png").path))
+
+    playback.updateMedia(
+      title: "诛仙",
+      subtitle: "旁白 · 第一章 青云",
+      playing: true,
+      active: true,
+      hasCoverPath: true,
+      coverPath: coverFile.path,
+      durationMs: 30000,
+      positionMs: 5000
+    )
+
+    let coverLoaded = expectation(description: "async cover artwork ready")
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { coverLoaded.fulfill() }
+    wait(for: [coverLoaded], timeout: 3)
+
+    let info = playback.buildNowPlayingInfo()
+    XCTAssertEqual(info[MPMediaItemPropertyTitle] as? String, "诛仙")
+    XCTAssertEqual(info[MPMediaItemPropertyArtist] as? String, "旁白 · 第一章 青云")
+    XCTAssertEqual((info[MPMediaItemPropertyPlaybackDuration] as? Double) ?? 0, 30.0, accuracy: 0.01)
+    XCTAssertEqual((info[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double) ?? 0, 5.0, accuracy: 0.01)
+    XCTAssertNotNil(info[MPMediaItemPropertyArtwork])
+
+    // 播放真实静音 WAV 时校验绝对/相对 seekAudio 与边界钳位
+    if ReaderPlayback.hasOutputDevice {
+      let audioFile = try file(String(repeating: "aa", count: 32) + ".wav", silentWav(milliseconds: 2000))
+      XCTAssertTrue(playback.play(id: "seek-seg", file: audioFile))
+      XCTAssertTrue(playback.pauseAudio(id: "seek-seg"))
+
+      let absSeek = playback.seekAudio(positionMs: 1200, deltaMs: nil)
+      XCTAssertEqual(absSeek["ok"] as? Bool, true)
+      XCTAssertEqual((absSeek["positionMs"] as? NSNumber)?.intValue, 1200)
+
+      let forwardClamped = playback.seekAudio(positionMs: nil, deltaMs: 15000)
+      XCTAssertEqual(forwardClamped["ok"] as? Bool, true)
+      let durMs = (forwardClamped["durationMs"] as? NSNumber)?.intValue ?? 0
+      let clampedPos = (forwardClamped["positionMs"] as? NSNumber)?.intValue ?? -1
+      XCTAssertGreaterThan(durMs, 1500)
+      XCTAssertEqual(clampedPos, max(0, durMs - 80))
+
+      let backClamped = playback.seekAudio(positionMs: nil, deltaMs: -15000)
+      XCTAssertEqual(backClamped["ok"] as? Bool, true)
+      XCTAssertEqual((backClamped["positionMs"] as? NSNumber)?.intValue, 0)
+    }
+
+    // 停止后清空封面与时长元数据
+    playback.updateMedia(title: "", subtitle: "", playing: false, active: false)
+    let cleared = playback.buildNowPlayingInfo()
+    XCTAssertNil(cleared[MPMediaItemPropertyArtwork])
+    XCTAssertNil(cleared[MPMediaItemPropertyPlaybackDuration])
     playback.release()
   }
 }

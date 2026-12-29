@@ -1,6 +1,7 @@
 import AVFoundation
 import Cocoa
 import CoreAudio
+import ImageIO
 import MediaPlayer
 import Security
 
@@ -61,6 +62,7 @@ enum ReaderPlaybackError: Error { case invalidSecret }
 /// delegate completions are scoped to the current player/utterance and token.
 final class ReaderPlayback: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
   static let maxAudioBytes = 16 * 1024 * 1024
+  static let maxCoverBytes = 8 * 1024 * 1024
   private static let allowedAudioFilePattern =
     #"^(?:tts_[0-9]+-[0-9]+-[0-9]+-[0-9]+|[0-9a-f]{64}|immersive_preview_-?[0-9]+)\.(mp3|wav)$"#
   private let emit: (String, [String: Any]) -> Void
@@ -91,6 +93,15 @@ final class ReaderPlayback: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
   private var sleepDeadline: Int64 = 0
   private var sleepWork: DispatchWorkItem?
   private var mediaActive = false
+  private var mediaPlaying = false
+  private var mediaTitle = ""
+  private var mediaSubtitle = ""
+  private var mediaCoverPath: String?
+  private var mediaArtwork: MPMediaItemArtwork?
+  private var coverLoadGeneration: UInt64 = 0
+  private var metadataDurationMs: Int = 0
+  private var metadataPositionMs: Int = 0
+  private let coverQueue = DispatchQueue(label: "com.fanqie.reader.cover-load", qos: .utility)
   private var targets: [(MPRemoteCommand, Any)] = []
   private let outputQueue = DispatchQueue(label: "com.fanqie.reader.audio-output")
   private var outputListener: AudioObjectPropertyListenerBlock?
@@ -377,6 +388,8 @@ final class ReaderPlayback: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
       paused = false
       audio = player
       guard player.play() else { _ = stop(); return false }
+      metadataPositionMs = startPositionMs
+      refreshNowPlayingInfo()
       return true
     } catch { return false }
   }
@@ -487,6 +500,8 @@ final class ReaderPlayback: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
       self.native = false
       self.paused = false
       if ready.play() {
+        self.metadataPositionMs = 0
+        self.refreshNowPlayingInfo()
         self.emit("onAudioTransition", ["completedId": completedID, "startedId": targetID])
       } else {
         ready.delegate = nil
@@ -527,13 +542,18 @@ final class ReaderPlayback: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
     clearPreloaded()
     player.pause()
     paused = true
+    refreshNowPlayingInfo()
     return true
   }
   func resumeAudio(id: String?) -> Bool {
     guard !native, currentID != nil, id == nil || id == currentID, let player = audio else { return false }
     paused = false
     player.rate = playbackRate
-    return player.play()
+    let started = player.play()
+    if started {
+      refreshNowPlayingInfo()
+    }
+    return started
   }
   func setVolume(_ value: Double) -> Bool {
     guard value.isFinite, value >= 0, value <= 1 else { return false }
@@ -551,7 +571,37 @@ final class ReaderPlayback: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
     audio?.rate = playbackRate
     nextAudio?.rate = playbackRate
     pendingTransitionAudio?.rate = playbackRate
+    refreshNowPlayingInfo()
     return true
+  }
+  /// 按毫秒绝对位置或相对偏移跳转当前播放音频，并同步刷新系统控制中心进度
+  func seekAudio(positionMs: Int?, deltaMs: Int?) -> [String: Any] {
+    guard !native, currentID != nil, let player = audio else {
+      return ["ok": false]
+    }
+    let durationMs = Int(max(0, (player.duration * 1000.0).rounded()))
+    guard durationMs > 0 else {
+      return ["ok": false]
+    }
+    let currentMs = Int(max(0, (player.currentTime * 1000.0).rounded()))
+    let rawTarget: Int
+    if let absPos = positionMs {
+      rawTarget = absPos
+    } else if let delta = deltaMs {
+      rawTarget = currentMs + delta
+    } else {
+      rawTarget = currentMs
+    }
+    let maxSeek = max(0, durationMs - 80)
+    let targetMs = min(maxSeek, max(0, rawTarget))
+    player.currentTime = Double(targetMs) / 1000.0
+    metadataPositionMs = targetMs
+    refreshNowPlayingInfo()
+    return [
+      "ok": true,
+      "positionMs": targetMs,
+      "durationMs": durationMs,
+    ]
   }
   func audioPosition() -> [String: Any] {
     let playing = !native && !paused && audio?.isPlaying == true
@@ -614,6 +664,119 @@ final class ReaderPlayback: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
     _ = stop()
     emit("onAudioError", ["id": id])
   }
+  /// 按安全文件边界与最大边像素在后台解码书籍封面，供系统控制中心展示
+  static func loadCoverImage(at rawPath: String, maxDimension: CGFloat = 512) -> NSImage? {
+    let clean = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !clean.isEmpty else { return nil }
+    let url = URL(fileURLWithPath: clean).standardizedFileURL
+    guard url.isFileURL,
+          let values = try? url.resourceValues(forKeys: [
+            .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey,
+          ]),
+          values.isRegularFile == true,
+          values.isSymbolicLink != true,
+          let size = values.fileSize, size > 0, size <= maxCoverBytes,
+          let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+          let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+      return nil
+    }
+    let options: [CFString: Any] = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceThumbnailMaxPixelSize: Int(max(1, maxDimension.rounded())),
+    ]
+    guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+          cgImage.width > 0, cgImage.height > 0 else {
+      return nil
+    }
+    return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+  }
+
+  private func loadCoverAsync(_ rawPath: String?) {
+    let clean = rawPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let normalized = (clean?.isEmpty == true) ? nil : clean
+    if normalized == mediaCoverPath { return }
+    mediaCoverPath = normalized
+    coverLoadGeneration &+= 1
+    let gen = coverLoadGeneration
+    mediaArtwork = nil
+    guard let targetPath = normalized else {
+      refreshNowPlayingInfo()
+      return
+    }
+    coverQueue.async { [weak self] in
+      let image = Self.loadCoverImage(at: targetPath)
+      DispatchQueue.main.async {
+        guard let self = self,
+              self.coverLoadGeneration == gen,
+              self.mediaCoverPath == targetPath else {
+          return
+        }
+        if let image = image {
+          self.mediaArtwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+        } else {
+          self.mediaArtwork = nil
+        }
+        self.refreshNowPlayingInfo()
+      }
+    }
+  }
+
+  private func effectiveDurationAndPositionSeconds() -> (duration: Double, position: Double) {
+    let liveDuration = (!native && audio != nil && (audio?.duration ?? 0) > 0)
+      ? (audio?.duration ?? 0)
+      : 0
+    let livePosition = (!native && audio != nil) ? max(0, audio?.currentTime ?? 0) : 0
+    let duration = liveDuration > 0
+      ? liveDuration
+      : (metadataDurationMs > 0 ? Double(metadataDurationMs) / 1000.0 : 0)
+    let position = liveDuration > 0
+      ? min(liveDuration, livePosition)
+      : Double(max(0, metadataPositionMs)) / 1000.0
+    return (duration, duration > 0 ? min(duration, max(0, position)) : 0)
+  }
+
+  /// 构建当前系统控制中心播放元数据（供主路径与原生单测复用）
+  func buildNowPlayingInfo() -> [String: Any] {
+    let effectiveTitle = mediaTitle.isEmpty ? "听书" : mediaTitle
+    var info: [String: Any] = [
+      MPMediaItemPropertyTitle: String(effectiveTitle.prefix(256)),
+      MPMediaItemPropertyAlbumTitle: String(mediaSubtitle.prefix(256)),
+      MPMediaItemPropertyArtist: String(mediaSubtitle.prefix(256)),
+      MPNowPlayingInfoPropertyDefaultPlaybackRate: Double(playbackRate),
+      MPNowPlayingInfoPropertyPlaybackRate: mediaPlaying ? Double(playbackRate) : 0.0,
+    ]
+    let timeline = effectiveDurationAndPositionSeconds()
+    if timeline.duration > 0 {
+      info[MPMediaItemPropertyPlaybackDuration] = timeline.duration
+      info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = timeline.position
+    }
+    if let artwork = mediaArtwork {
+      info[MPMediaItemPropertyArtwork] = artwork
+    }
+    return info
+  }
+
+  private func refreshNowPlayingInfo() {
+    guard mediaControls else { return }
+    let center = MPRemoteCommandCenter.shared()
+    if mediaActive {
+      installMediaCommands()
+      MPNowPlayingInfoCenter.default().nowPlayingInfo = buildNowPlayingInfo()
+      MPNowPlayingInfoCenter.default().playbackState = mediaPlaying ? .playing : .paused
+    } else {
+      MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+      MPNowPlayingInfoCenter.default().playbackState = .stopped
+    }
+    let timeline = effectiveDurationAndPositionSeconds()
+    center.playCommand.isEnabled = mediaActive && !mediaPlaying
+    center.pauseCommand.isEnabled = mediaActive && mediaPlaying
+    center.nextTrackCommand.isEnabled = mediaActive
+    center.previousTrackCommand.isEnabled = mediaActive
+    center.stopCommand.isEnabled = mediaActive
+    center.changePlaybackPositionCommand.isEnabled = mediaActive && !native && timeline.duration > 0
+  }
+
   private func installMediaCommands() {
     guard mediaControls, targets.isEmpty else { return }
     let center = MPRemoteCommandCenter.shared()
@@ -634,28 +797,65 @@ final class ReaderPlayback: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
       }
       targets.append((command, target))
     }
-  }
-  func updateMedia(title: String, subtitle: String, playing: Bool, active: Bool) {
-    guard mediaControls else { return }
-    mediaActive = active
-    if active {
-      installMediaCommands()
-      MPNowPlayingInfoCenter.default().nowPlayingInfo = [
-        MPMediaItemPropertyTitle: String(title.prefix(256)),
-        MPMediaItemPropertyAlbumTitle: String(subtitle.prefix(256)),
-        MPNowPlayingInfoPropertyPlaybackRate: playing ? 1.0 : 0.0,
-      ]
-      MPNowPlayingInfoCenter.default().playbackState = playing ? .playing : .paused
-    } else {
-      MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-      MPNowPlayingInfoCenter.default().playbackState = .stopped
+    let positionTarget = center.changePlaybackPositionCommand.addTarget { [weak self] event in
+      guard let self = self,
+            let positionEvent = event as? MPChangePlaybackPositionCommandEvent else {
+        return .commandFailed
+      }
+      let targetMs = max(0, Int((positionEvent.positionTime * 1000.0).rounded()))
+      var accepted = false
+      let action = {
+        guard self.mediaActive else { return }
+        let res = self.seekAudio(positionMs: targetMs, deltaMs: nil)
+        if res["ok"] as? Bool == true {
+          let actualMs = (res["positionMs"] as? NSNumber)?.intValue ?? targetMs
+          self.emit("onAudioSeeked", [
+            "id": self.currentID.map { $0 as Any } ?? NSNull(),
+            "positionMs": actualMs,
+          ])
+          accepted = true
+        }
+      }
+      if Thread.isMainThread { action() }
+      else { DispatchQueue.main.sync(execute: action) }
+      return accepted ? .success : .noSuchContent
     }
-    let center = MPRemoteCommandCenter.shared()
-    center.playCommand.isEnabled = active && !playing
-    center.pauseCommand.isEnabled = active && playing
-    center.nextTrackCommand.isEnabled = active
-    center.previousTrackCommand.isEnabled = active
-    center.stopCommand.isEnabled = active
+    targets.append((center.changePlaybackPositionCommand, positionTarget))
+  }
+
+  func updateMedia(
+    title: String,
+    subtitle: String,
+    playing: Bool,
+    active: Bool,
+    hasCoverPath: Bool = false,
+    coverPath: String? = nil,
+    durationMs: Int? = nil,
+    positionMs: Int? = nil
+  ) {
+    mediaActive = active
+    mediaPlaying = active && playing
+    mediaTitle = title
+    mediaSubtitle = subtitle
+    if !active {
+      metadataDurationMs = 0
+      metadataPositionMs = 0
+      mediaCoverPath = nil
+      mediaArtwork = nil
+      coverLoadGeneration &+= 1
+      refreshNowPlayingInfo()
+      return
+    }
+    if let duration = durationMs, duration >= 0 {
+      metadataDurationMs = duration
+    }
+    if let position = positionMs, position >= 0 {
+      metadataPositionMs = position
+    }
+    if hasCoverPath {
+      loadCoverAsync(coverPath)
+    }
+    refreshNowPlayingInfo()
   }
   func release() {
     _ = stop()

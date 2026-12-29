@@ -275,13 +275,25 @@ final class ReaderNativePlatform: NSObject, NSMenuItemValidation {
       result(playback.resumeAudio(id: args["id"] as? String))
     case "setAudioVolume":
       result(playback.setVolume((args["volume"] as? NSNumber)?.doubleValue ?? 1))
+    case "seekAudio":
+      let positionMs = (args["positionMs"] as? NSNumber)?.intValue
+      let deltaMs = (args["deltaMs"] as? NSNumber)?.intValue
+      result(playback.seekAudio(positionMs: positionMs, deltaMs: deltaMs))
     case "setSleepDeadline":
       result(playback.setDeadline((args["milliseconds"] as? NSNumber)?.int64Value ?? 0))
     case "getPlaybackState":
       result(playback.playbackState())
     case "updateMediaPlaybackState":
-      playback.updateMedia(title: args["title"] as? String ?? "", subtitle: args["subtitle"] as? String ?? "",
-        playing: args["isPlaying"] as? Bool ?? false, active: args["isActive"] as? Bool ?? false)
+      playback.updateMedia(
+        title: args["title"] as? String ?? "",
+        subtitle: args["subtitle"] as? String ?? "",
+        playing: args["isPlaying"] as? Bool ?? false,
+        active: args["isActive"] as? Bool ?? false,
+        hasCoverPath: args.keys.contains("coverPath"),
+        coverPath: args["coverPath"] as? String,
+        durationMs: (args["durationMs"] as? NSNumber)?.intValue,
+        positionMs: (args["positionMs"] as? NSNumber)?.intValue
+      )
       result(true)
     case "releasePlaybackService":
       playback.release()
@@ -410,6 +422,16 @@ final class ReaderNativePlatform: NSObject, NSMenuItemValidation {
       settings.action = #selector(openSettings)
     }
     let file = NSMenu(title: "文件")
+    let continueReadItem = NSMenuItem(
+      title: "继续上次阅读", action: #selector(continueReading), keyEquivalent: "r")
+    continueReadItem.target = self
+    file.addItem(continueReadItem)
+    let continueListenItem = NSMenuItem(
+      title: "继续上次听书", action: #selector(continueListening), keyEquivalent: "r")
+    continueListenItem.keyEquivalentModifierMask = [.command, .shift]
+    continueListenItem.target = self
+    file.addItem(continueListenItem)
+    file.addItem(.separator())
     let importItem = NSMenuItem(
       title: "导入本地小说…", action: #selector(importBook), keyEquivalent: "o")
     importItem.target = self
@@ -465,6 +487,8 @@ final class ReaderNativePlatform: NSObject, NSMenuItemValidation {
     }
   }
 
+  @objc private func continueReading() { sendCommand("continueReading") }
+  @objc private func continueListening() { sendCommand("continueListening") }
   @objc private func importBook() { sendCommand("import") }
   @objc private func openNotes() { sendCommand("notes") }
   @objc private func openSettings() { sendCommand("settings") }
@@ -473,6 +497,10 @@ final class ReaderNativePlatform: NSObject, NSMenuItemValidation {
   @objc private func readerAction(_ sender: NSMenuItem) {
     guard let command = sender.representedObject as? String else { return }
     sendCommand(command)
+  }
+
+  func sendDesktopCommand(_ name: String) {
+    sendCommand(name)
   }
 
   private func sendCommand(_ name: String) {

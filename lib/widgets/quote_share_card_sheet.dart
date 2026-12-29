@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../app_theme.dart';
+import '../services/file_export_service.dart';
 import '../services/reader_platform.dart';
 import '../services/reader_system_service.dart';
 
@@ -76,13 +77,16 @@ const _kQuoteCardStyles = <_QuoteCardStyle>[
   ),
 ];
 
-/// 划线金句海报卡片预览与原生图片分享抽屉
+/// 划线金句海报卡片预览与跨端图片导出/分享面板
 class QuoteShareCardSheet extends StatefulWidget {
   final String quote;
   final String bookName;
   final String? author;
   final String? chapterTitle;
   final String? noteText;
+  final FileExportService? exportService;
+  final Future<Directory> Function()? temporaryDirectoryProvider;
+  final Future<Uint8List> Function()? pngBytesRenderer;
 
   const QuoteShareCardSheet({
     super.key,
@@ -91,6 +95,9 @@ class QuoteShareCardSheet extends StatefulWidget {
     this.author,
     this.chapterTitle,
     this.noteText,
+    this.exportService,
+    this.temporaryDirectoryProvider,
+    this.pngBytesRenderer,
   });
 
   static Future<void> show(
@@ -100,7 +107,39 @@ class QuoteShareCardSheet extends StatefulWidget {
     String? author,
     String? chapterTitle,
     String? noteText,
+    FileExportService? exportService,
+    Future<Directory> Function()? temporaryDirectoryProvider,
+    Future<Uint8List> Function()? pngBytesRenderer,
   }) {
+    if (ReaderPlatform.isDesktop) {
+      return showDialog<void>(
+        context: context,
+        barrierColor: Colors.black.withValues(alpha: .18),
+        builder: (dialogContext) => Dialog(
+          key: const ValueKey('desktop-reader-dialog'),
+          backgroundColor: AppTheme.surfaceOf(dialogContext),
+          surfaceTintColor: Colors.transparent,
+          clipBehavior: Clip.antiAlias,
+          insetPadding: const EdgeInsets.all(24),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
+          child: SizedBox(
+            width: 540,
+            child: QuoteShareCardSheet(
+              quote: quote,
+              bookName: bookName,
+              author: author,
+              chapterTitle: chapterTitle,
+              noteText: noteText,
+              exportService: exportService,
+              temporaryDirectoryProvider: temporaryDirectoryProvider,
+              pngBytesRenderer: pngBytesRenderer,
+            ),
+          ),
+        ),
+      );
+    }
     return showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -115,6 +154,9 @@ class QuoteShareCardSheet extends StatefulWidget {
         author: author,
         chapterTitle: chapterTitle,
         noteText: noteText,
+        exportService: exportService,
+        temporaryDirectoryProvider: temporaryDirectoryProvider,
+        pngBytesRenderer: pngBytesRenderer,
       ),
     );
   }
@@ -149,20 +191,26 @@ class _QuoteShareCardSheetState extends State<QuoteShareCardSheet> {
     if (_sharing) return;
     setState(() => _sharing = true);
     try {
-      final boundary =
-          _repaintKey.currentContext?.findRenderObject()
-              as RenderRepaintBoundary?;
-      if (boundary == null) {
-        throw StateError('卡片尚未渲染完成');
+      final Uint8List bytes;
+      if (widget.pngBytesRenderer != null) {
+        bytes = await widget.pngBytesRenderer!();
+      } else {
+        final boundary =
+            _repaintKey.currentContext?.findRenderObject()
+                as RenderRepaintBoundary?;
+        if (boundary == null) {
+          throw StateError('卡片尚未渲染完成');
+        }
+        final image = await boundary.toImage(pixelRatio: 3.0);
+        final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+        image.dispose();
+        if (byteData == null) {
+          throw StateError('生成图片字节失败');
+        }
+        bytes = byteData.buffer.asUint8List();
       }
-      final image = await boundary.toImage(pixelRatio: 3.0);
-      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
-      image.dispose();
-      if (byteData == null) {
-        throw StateError('生成图片字节失败');
-      }
-      final bytes = byteData.buffer.asUint8List();
-      final cacheDir = await getTemporaryDirectory();
+      final cacheDir = await (widget.temporaryDirectoryProvider ??
+          getTemporaryDirectory)();
       final outDir = Directory('${cacheDir.path}/quote_cards');
       if (!await outDir.exists()) {
         await outDir.create(recursive: true);
@@ -178,7 +226,7 @@ class _QuoteShareCardSheetState extends State<QuoteShareCardSheet> {
           title: '分享《${widget.bookName}》金句卡片',
         );
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
             SnackBar(
               content: Text(ok ? '已调起系统分享面板' : '图片已生成：${outFile.path}'),
               duration: const Duration(seconds: 2),
@@ -186,10 +234,47 @@ class _QuoteShareCardSheetState extends State<QuoteShareCardSheet> {
           );
           if (ok) Navigator.pop(context);
         }
+      } else if (ReaderPlatform.isDesktop) {
+        final safeBook = widget.bookName
+            .trim()
+            .replaceAll(RegExp(r'[/\\:*?"<>|\x00]'), '_');
+        final fileName =
+            '书摘_${safeBook.isEmpty ? "金句" : safeBook}_$stamp.png';
+        final exporter = widget.exportService ?? FileExportService();
+        final result = await exporter.save(
+          outFile,
+          name: fileName,
+          mimeType: 'image/png',
+        );
+        try {
+          if (await outFile.exists()) {
+            await outFile.delete();
+          }
+        } catch (_) {}
+        if (mounted) {
+          final String message;
+          switch (result.status) {
+            case FileExportStatus.saved:
+              message = '海报已保存到 ${result.path}';
+              break;
+            case FileExportStatus.cancelled:
+              message = '已取消保存海报';
+              break;
+            case FileExportStatus.failed:
+              message = '保存海报失败：${result.error ?? "请检查文件权限与存储空间"}';
+              break;
+          }
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+            SnackBar(
+              content: Text(message),
+              duration: const Duration(seconds: 3),
+            ),
+          );
+        }
       } else {
         await Clipboard.setData(ClipboardData(text: _formattedText()));
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
             SnackBar(
               content: Text('海报已保存到 ${outFile.path}，金句文本已复制'),
               duration: const Duration(seconds: 3),
@@ -224,17 +309,24 @@ class _QuoteShareCardSheetState extends State<QuoteShareCardSheet> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const SizedBox(height: 10),
-            Container(
-              width: 36,
-              height: 4,
-              decoration: BoxDecoration(
-                color: AppTheme.textHintOf(context).withValues(alpha: 0.4),
-                borderRadius: BorderRadius.circular(2),
+            if (!ReaderPlatform.isDesktop) ...[
+              const SizedBox(height: 10),
+              Container(
+                width: 36,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: AppTheme.textHintOf(context).withValues(alpha: 0.4),
+                  borderRadius: BorderRadius.circular(2),
+                ),
               ),
-            ),
+            ],
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 8, 6),
+              padding: EdgeInsets.fromLTRB(
+                16,
+                ReaderPlatform.isDesktop ? 12 : 8,
+                8,
+                6,
+              ),
               child: Row(
                 children: [
                   const Icon(
@@ -529,8 +621,19 @@ class _QuoteShareCardSheetState extends State<QuoteShareCardSheet> {
                                 color: Colors.white,
                               ),
                             )
-                          : const Icon(Icons.share_rounded, size: 18),
-                      label: Text(_sharing ? '正在生成高清海报…' : '分享海报图片'),
+                          : Icon(
+                              ReaderPlatform.isDesktop
+                                  ? Icons.save_alt_rounded
+                                  : Icons.share_rounded,
+                              size: 18,
+                            ),
+                      label: Text(
+                        _sharing
+                            ? '正在生成高清海报…'
+                            : (ReaderPlatform.isDesktop
+                                  ? '保存海报图片'
+                                  : '分享海报图片'),
+                      ),
                     ),
                   ),
                 ],
