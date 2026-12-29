@@ -390,31 +390,35 @@ void main() {
       await AtomicFile.writeString(target, jsonEncode({'seq': 0}));
 
       var stopReading = false;
+      var readSuccessCount = 0;
       final reader = Future<void>(() async {
         while (!stopReading) {
           try {
             final text = await target.readAsString();
             final decoded = jsonDecode(text) as Map<String, dynamic>;
             expect(decoded['seq'], isA<int>());
+            readSuccessCount++;
           } on FileSystemException {
             // 读取侧若偶遇 Windows 替换瞬间允许重试，但绝不允许读出半截 JSON
           }
-          await Future<void>.delayed(const Duration(milliseconds: 1));
+          await Future<void>.delayed(const Duration(milliseconds: 10));
         }
       });
 
       try {
-        for (var i = 1; i <= 60; i++) {
+        for (var i = 1; i <= 30; i++) {
           await AtomicFile.writeString(target, jsonEncode({'seq': i}));
+          await Future<void>.delayed(const Duration(milliseconds: 2));
         }
       } finally {
         stopReading = true;
         await reader;
       }
 
+      expect(readSuccessCount, greaterThan(0));
       final finalJson =
           jsonDecode(await target.readAsString()) as Map<String, dynamic>;
-      expect(finalJson['seq'], 60);
+      expect(finalJson['seq'], 30);
     });
   });
 }

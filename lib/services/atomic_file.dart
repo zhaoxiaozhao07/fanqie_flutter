@@ -4,25 +4,29 @@ import 'dart:io';
 /// never an empty/truncated intermediate value.
 class AtomicFile {
   static final Map<String, Future<void>> _writes = {};
+  static int _stagingSeq = 0;
 
   static bool _isTransientWindowsLock(FileSystemException error) {
     if (!Platform.isWindows) return false;
     final code = error.osError?.errorCode;
-    // ERROR_ACCESS_DENIED (5) 与 ERROR_SHARING_VIOLATION (32) 在 Windows NTFS
-    // 并发读取或杀毒软件扫描目标文件时偶发出现，短暂退避后重命名即可恢复。
-    return code == 5 || code == 32;
+    // ERROR_ACCESS_DENIED (5)、ERROR_SHARING_VIOLATION (32) 与
+    // ERROR_LOCK_VIOLATION (33) 在 Windows NTFS 并发读取或杀毒软件
+    // 扫描目标文件时偶发出现，短暂退避后重命名即可恢复。
+    return code == 5 || code == 32 || code == 33;
   }
 
   static Future<void> _renameWithRetry(File staging, String targetPath) async {
-    for (var attempt = 0; attempt < 8; attempt++) {
+    const maxAttempts = 15;
+    for (var attempt = 0; attempt < maxAttempts; attempt++) {
       try {
         await staging.rename(targetPath);
         return;
       } on FileSystemException catch (error) {
-        if (!_isTransientWindowsLock(error) || attempt == 7) {
+        if (!_isTransientWindowsLock(error) || attempt == maxAttempts - 1) {
           rethrow;
         }
-        await Future<void>.delayed(Duration(milliseconds: 10 * (attempt + 1)));
+        final delayMs = (15 * (attempt + 1)).clamp(15, 150);
+        await Future<void>.delayed(Duration(milliseconds: delayMs));
       }
     }
   }
@@ -52,7 +56,8 @@ class AtomicFile {
         .catchError((_) {})
         .then((_) async {
           await file.parent.create(recursive: true);
-          final staging = File('${file.path}.pending');
+          final seq = ++_stagingSeq;
+          final staging = File('${file.path}.pending.$seq');
           try {
             await write(staging);
             await _renameWithRetry(staging, file.path);
