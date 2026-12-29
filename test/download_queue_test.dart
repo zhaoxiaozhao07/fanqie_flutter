@@ -83,7 +83,16 @@ void main() {
           const MethodChannel('com.fanqie.fanqie_flutter/download'),
           null,
         );
-    await root.delete(recursive: true);
+    for (var attempt = 0; attempt < 12; attempt++) {
+      if (!await root.exists()) break;
+      try {
+        await root.delete(recursive: true);
+        break;
+      } on FileSystemException {
+        if (attempt == 11) rethrow;
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+    }
   });
 
   List<Chapter> chapters({bool images = false}) => [

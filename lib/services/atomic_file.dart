@@ -5,6 +5,41 @@ import 'dart:io';
 class AtomicFile {
   static final Map<String, Future<void>> _writes = {};
 
+  static bool _isTransientWindowsLock(FileSystemException error) {
+    if (!Platform.isWindows) return false;
+    final code = error.osError?.errorCode;
+    // ERROR_ACCESS_DENIED (5) 与 ERROR_SHARING_VIOLATION (32) 在 Windows NTFS
+    // 并发读取或杀毒软件扫描目标文件时偶发出现，短暂退避后重命名即可恢复。
+    return code == 5 || code == 32;
+  }
+
+  static Future<void> _renameWithRetry(File staging, String targetPath) async {
+    for (var attempt = 0; attempt < 8; attempt++) {
+      try {
+        await staging.rename(targetPath);
+        return;
+      } on FileSystemException catch (error) {
+        if (!_isTransientWindowsLock(error) || attempt == 7) {
+          rethrow;
+        }
+        await Future<void>.delayed(Duration(milliseconds: 10 * (attempt + 1)));
+      }
+    }
+  }
+
+  static Future<void> _deleteStagingBestEffort(File staging) async {
+    for (var attempt = 0; attempt < 4; attempt++) {
+      if (!await staging.exists()) return;
+      try {
+        await staging.delete();
+        return;
+      } on FileSystemException catch (error) {
+        if (!_isTransientWindowsLock(error) || attempt == 3) return;
+        await Future<void>.delayed(Duration(milliseconds: 10 * (attempt + 1)));
+      }
+    }
+  }
+
   static Future<void> writeString(File file, String value) =>
       _write(file, (staging) => staging.writeAsString(value, flush: true));
 
@@ -20,9 +55,9 @@ class AtomicFile {
           final staging = File('${file.path}.pending');
           try {
             await write(staging);
-            await staging.rename(file.path);
+            await _renameWithRetry(staging, file.path);
           } finally {
-            if (await staging.exists()) await staging.delete();
+            await _deleteStagingBestEffort(staging);
           }
         })
         .whenComplete(() {

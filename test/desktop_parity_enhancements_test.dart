@@ -1,5 +1,7 @@
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:fanqie_flutter/services/atomic_file.dart';
 import 'package:fanqie_flutter/services/desktop_commands.dart';
 import 'package:fanqie_flutter/services/file_export_service.dart';
 import 'package:fanqie_flutter/services/reader_platform.dart';
@@ -368,5 +370,51 @@ void main() {
         });
       });
     }
+
+    test('AtomicFile 在高频并发读写下保持完整原子落盘不触发共享冲突', () async {
+      final dir = await Directory.systemTemp.createTemp('atomic-file-stress-');
+      addTearDown(() async {
+        for (var attempt = 0; attempt < 12; attempt++) {
+          if (!await dir.exists()) return;
+          try {
+            await dir.delete(recursive: true);
+            return;
+          } on FileSystemException {
+            if (attempt == 11) rethrow;
+            await Future<void>.delayed(const Duration(milliseconds: 50));
+          }
+        }
+      });
+
+      final target = File('${dir.path}/queue.json');
+      await AtomicFile.writeString(target, jsonEncode({'seq': 0}));
+
+      var stopReading = false;
+      final reader = Future<void>(() async {
+        while (!stopReading) {
+          try {
+            final text = await target.readAsString();
+            final decoded = jsonDecode(text) as Map<String, dynamic>;
+            expect(decoded['seq'], isA<int>());
+          } on FileSystemException {
+            // 读取侧若偶遇 Windows 替换瞬间允许重试，但绝不允许读出半截 JSON
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 1));
+        }
+      });
+
+      try {
+        for (var i = 1; i <= 60; i++) {
+          await AtomicFile.writeString(target, jsonEncode({'seq': i}));
+        }
+      } finally {
+        stopReading = true;
+        await reader;
+      }
+
+      final finalJson =
+          jsonDecode(await target.readAsString()) as Map<String, dynamic>;
+      expect(finalJson['seq'], 60);
+    });
   });
 }
