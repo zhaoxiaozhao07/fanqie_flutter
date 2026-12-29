@@ -76,7 +76,7 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(ReaderPlatform.channel, null);
-    await root.delete(recursive: true);
+    await _deleteTempDirSafely(root);
   });
   void desktopTest(String name, WidgetTesterCallback body) {
     testWidgets(name, (tester) async {
@@ -351,7 +351,10 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
 
       // 停止播放后恢复正文视口高度
-      await tester.runAsync(() => coord.stop());
+      await tester.runAsync(() async {
+        await coord.stop();
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+      });
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
       expect(coord.isActive, isFalse);
@@ -362,6 +365,20 @@ void main() {
       coord.dispose();
     },
   );
+}
+
+/// Windows 环境下异步文件写入关闭句柄可能存在数毫秒延迟，带短重试清理临时目录
+Future<void> _deleteTempDirSafely(Directory dir) async {
+  for (var attempt = 0; attempt < 12; attempt++) {
+    if (!await dir.exists()) return;
+    try {
+      await dir.delete(recursive: true);
+      return;
+    } on FileSystemException {
+      if (attempt == 11) rethrow;
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+  }
 }
 
 class _DesktopFakeTextAdapter implements TextModelAdapter {

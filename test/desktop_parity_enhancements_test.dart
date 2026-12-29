@@ -104,8 +104,15 @@ void main() {
           debugDefaultTargetPlatformOverride = null;
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
               .setMockMethodCallHandler(ReaderPlatform.channel, null);
-          if (await tempDir.exists()) {
-            await tempDir.delete(recursive: true);
+          for (var attempt = 0; attempt < 12; attempt++) {
+            if (!await tempDir.exists()) break;
+            try {
+              await tempDir.delete(recursive: true);
+              break;
+            } on FileSystemException {
+              if (attempt == 11) rethrow;
+              await Future<void>.delayed(const Duration(milliseconds: 50));
+            }
           }
         });
 

@@ -46,7 +46,7 @@ jobs:
   build:
     name: 测试并构建 arm64 Release DMG
     # A standard, non-larger Apple Silicon runner; do not use an Intel label.
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 90
     outputs:
       version: ${{ steps.version.outputs.version }}
