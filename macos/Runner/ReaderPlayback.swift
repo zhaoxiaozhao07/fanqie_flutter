@@ -738,6 +738,7 @@ final class ReaderPlayback: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
 
   /// 构建当前系统控制中心播放元数据（供主路径与原生单测复用）
   func buildNowPlayingInfo() -> [String: Any] {
+    guard mediaActive else { return [:] }
     let effectiveTitle = mediaTitle.isEmpty ? "听书" : mediaTitle
     var info: [String: Any] = [
       MPMediaItemPropertyTitle: String(effectiveTitle.prefix(256)),

@@ -1,3 +1,18 @@
+## v4.2.8 — 番茄小说正文/插图修复与 Windows / macOS 桌面端原生特性全面对齐（Android / Windows / macOS 三平台统一发布，构建 355）
+
+- **修复番茄小说可加载目录但无法在线阅读正文与下载章节的问题**：
+  - 将内置移动端正文主通道升级为官方头条阅读 3071-bit Diffie-Hellman 密钥交换 + AES-256-CBC 解密接口（`novel.snssdk.com/api/novel/book/reader/content/v1`，支持完整无锁正文与插图 `support_image=1`，含公钥子群校验、体积上限保护及严格 UTF-8 校验），并新增官方 NovelFM 3072-bit MODP Group 15 (CM) DH 通道作为主通道异常且已知书籍 ID 时的自动兜底。
+  - 修复 `signRequest` 动态签名参数提取，并将官方 DH 接口签名图床域名 `fanqiesdkpic.com` 加入 `BookImageFetcher` 白名单，恢复含插图章节的在线阅读、离线缓存与 EPUB 下载。
+- **补齐 Windows / macOS 桌面端听书媒体控制与快进快退能力（对齐 Android）**：
+  - 在 Windows（`IMFMediaEngine`）与 macOS（`AVAudioPlayer`）原生播放器桥接中补齐 `seekAudio` 实现，支持按毫秒绝对跳转与相对快进/快退 15 秒并执行安全边界钳位；经典听书与沉浸式听书面板均向桌面端开放「系统媒体键上/下一曲行为」配置（切换段 / 快进快退 15 秒 / 切换章）。
+  - Windows 接入原生系统媒体传输控制（SMTC：`ISystemMediaTransportControls` / `ISystemMediaTransportControls2`），macOS 升级 `MPNowPlayingInfoCenter` 与 `MPRemoteCommandCenter`：两端均完整展示书籍封面大图（安全异步解码，拒绝符号链接并限制尺寸/体积）、真实音频时长、实时播放进度条与倍速状态，并支持在系统媒体控制中心直接拖拽进度条跳转播放。
+- **适配桌面端金句书摘海报卡片与快捷继续阅读入口**：
+  - `QuoteShareCardSheet` 在 Windows 与 macOS 端改为居中桌面弹窗展示，底部导出按钮适配为「保存海报图片」，调用系统原生另存为对话框（Windows `IFileSaveDialog` / macOS `NSSavePanel`）导出高清 PNG，并在保存或取消后自动清理临时缓存文件。
+  - 新增桌面端一键续读/续听能力：支持 `Cmd/Ctrl + R` 继续上次阅读、`Cmd/Ctrl + Shift + R` 继续上次听书；macOS 同步新增菜单栏「文件」快捷项与 Dock 图标右键快捷菜单（继续上次阅读、继续上次听书、打开笔记工作台、导入本地小说）。
+- **三平台同步更新与测试稳定性加固**：
+  - 桌面端同步包含自 `v4.1.1` 以来的跨多段选词与自适应气泡工具栏、跨书笔记工作台、WebDAV 删除墓碑闭环与沉浸式听书协议优化；完成 Windows CI 并发测试稳定化与 macOS 原生 XCTest 全量校验。
+- **兼容性与发布校验**：`4.2.8+355`，标签 `v4.2.8`，未变更 `pubspec.lock` 依赖锁定与本地数据目录结构；沿用仓库正式发布密钥签名，可直接覆盖安装旧版，无需删书或清除数据。
+
 ## v4.2.7 — 番茄小说正文/插图修复与 Windows / macOS 桌面端原生特性全面对齐（Android / Windows / macOS 三平台统一发布，构建 354）
 
 - **修复番茄小说可加载目录但无法在线阅读正文与下载章节的问题**：
