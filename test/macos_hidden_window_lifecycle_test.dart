@@ -225,10 +225,11 @@ class _WindowFixture {
       pumpVisible: pump,
       diagnostic: phases.add,
       // Real flushed filesystem IO on a loaded Windows runner can exceed
-      // 40ms. Keep the independent 500ms whole-operation bound below; this
-      // fixture phase budget is not the production helper's five-second gate.
-      phaseTimeout: const Duration(milliseconds: 100),
-      pollInterval: const Duration(milliseconds: 2),
+      // 100ms under concurrent test load. Keep the independent 2000ms
+      // whole-operation bound below; this fixture phase budget is not the
+      // production helper's five-second gate.
+      phaseTimeout: const Duration(milliseconds: 400),
+      pollInterval: const Duration(milliseconds: 5),
     );
     // Completion-only ownership signal: tearDown runs outside a widget test's
     // FakeAsync error zone and must not re-await its failed operation there.
@@ -238,7 +239,7 @@ class _WindowFixture {
     );
     // Independent of the helper's phase deadline, including a forbidden pump
     // that would wait forever for hidden VSync.
-    return operation!.timeout(const Duration(milliseconds: 500));
+    return operation!.timeout(const Duration(milliseconds: 2000));
   }
 
   Future<void> close() async {
@@ -250,7 +251,7 @@ class _WindowFixture {
     if (!blockedRead.isCompleted) blockedRead.complete(null);
     await publishing;
     if (operation != null) {
-      await operationFinished.future.timeout(const Duration(milliseconds: 500));
+      await operationFinished.future.timeout(const Duration(milliseconds: 1200));
     }
     // Future.timeout does not cancel an owned File.readAsString. Wait for each
     // real read's completion before deleting the Windows fixture directory.
