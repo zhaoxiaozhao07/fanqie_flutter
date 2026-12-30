@@ -1,3 +1,14 @@
+## v4.2.12 — 修复番茄小说书评、段评、帖子回复无法查看与书籍评分缺失问题（Android / Windows / macOS 三平台统一发布，构建 359）
+
+- **修复番茄小说阅读时书评、段评与书圈帖子回复无法加载的问题**：
+  - 上游网关对旧版 `POST /novel/commentapi/comment/list/{id}/v1/` 全域名返回 `Code: 110001`，导致段评列表、全书读者书评及书圈帖子回复全面失效。
+  - 将段评列表主通道升级为官方 `GET /reading/ugc/idea/comment_list/v/`（支持热门/最新排序、服务端 `next_offset` 分页、原文引用、空段兼容及无指定段落时的热门聚合）；将全书书评升级为 `GET /reading/ugc/novel_comment/book/v/`（显式支持热门 `sort=1` 与最新 `sort=time` 及评分解析）；将书圈帖子一级回复升级为 `GET /reading/ugc/postdata/comment/v1`，并兼容扁平 UGC 用户称号、贴纸与高清配图字段。
+  - 修复全书书评二级回复上下文参数不匹配导致返回空列表的问题（新增 `getBookReviewReplies` 传 `comment_type=2, group_type=1`），并为二级回复与段评统计分别接入 `GET /reading/ugc/reply/topic/v/` 与 `GET /reading/ugc/idea/list/v/` 自动兜底。
+- **修复书籍详情评分缺失并增强阅读期书评体验**：
+  - 为 `FanqieBackendEngine.getBookDetail` 接入官方移动端 `GET /reading/bookapi/detail/v/` 补齐与兜底能力，解决网页详情页缺失评分与标签单一的问题。
+  - 优化 `ParagraphCommentSheet` 书评模式加载/空态文案，新增 10 分制星级评分展示、头像加载错误容错与分页防停滞去重；书籍详情页书评精选支持点击查看全部并在网络失败时提供重试入口；阅读器「更多阅读工具」新增「读者书评」快捷入口。
+- **兼容性与发布校验**：`4.2.12+359`，标签 `v4.2.12`，未变更 `pubspec.lock` 依赖锁定与本地数据目录结构；沿用仓库正式发布密钥签名，可直接覆盖安装旧版，无需删书或清除数据。
+
 ## v4.2.11 — 番茄小说正文/插图修复、Windows / macOS 桌面端原生特性全面对齐与 Windows 原子落盘加固（Android / Windows / macOS 三平台统一发布，构建 358）
 
 - **修复番茄小说可加载目录但无法在线阅读正文与下载章节的问题**：

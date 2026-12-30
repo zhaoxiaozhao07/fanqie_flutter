@@ -41,7 +41,12 @@ class ApiService {
     this.commentDocuments,
   }) : _client = client ?? http.Client(),
        _mobileGateway = mobileGateway ?? FanqieMobileGateway(),
-       _engine = engine ?? FanqieBackendEngine(client: client);
+       _engine =
+           engine ??
+           FanqieBackendEngine(
+             client: client,
+             mobileGateway: mobileGateway,
+           );
 
   void _refreshComments(String key, Future<Object?> Function() fetch) {
     if (_disposed) return;
@@ -170,7 +175,7 @@ class ApiService {
     try {
       final stats =
           await (chapterStatsLoader?.call(cleanId) ??
-              _mobileGateway.fetchChapterCommentStats(cleanId));
+              _mobileGateway.fetchChapterCommentStats(cleanId, bookId: bookId));
       if (stats != null) {
         await _saveCommentStatsToDisk(cleanId, stats, bookId: bookId);
         return stats;
@@ -548,7 +553,7 @@ class ApiService {
     count: count,
   );
 
-  /// 获取指定评论的楼中楼二级回复列表
+  /// 获取指定评论的楼中楼二级回复列表（段评/章评）
   Future<CommentReplyPageData?> getCommentReplies(
     String commentId, {
     String cursor = '',
@@ -556,6 +561,22 @@ class ApiService {
   }) async {
     return _mobileGateway.fetchCommentReplies(
       commentId,
+      cursor: cursor,
+      count: count,
+    );
+  }
+
+  /// 获取全书读者书评的二级回复列表
+  Future<CommentReplyPageData?> getBookReviewReplies(
+    String commentId, {
+    String bookId = '',
+    String cursor = '',
+    int count = 20,
+  }) async {
+    return _mobileGateway.fetchCommentReplies(
+      commentId,
+      bookId: bookId,
+      isBookReview: true,
       cursor: cursor,
       count: count,
     );

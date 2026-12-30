@@ -6317,6 +6317,13 @@ class _ReaderScreenState extends State<ReaderScreen>
             highlighted: false,
             onTap: _openBookDetail,
           ),
+          if (!widget.offlineOnly && !widget.book.bookId.startsWith('local_'))
+            (
+              icon: Icons.rate_review_outlined,
+              label: '读者书评',
+              highlighted: false,
+              onTap: _openBookReviews,
+            ),
         ];
 
     _beginReaderPanel();
@@ -6524,6 +6531,26 @@ class _ReaderScreenState extends State<ReaderScreen>
       context,
       MaterialPageRoute(builder: (_) => BookDetailScreen(book: widget.book)),
     );
+  }
+
+  /// 在阅读器中直接打开本书读者书评抽屉
+  void _openBookReviews() {
+    if (widget.offlineOnly || widget.book.bookId.startsWith('local_')) return;
+    final theme = _themes[_themeIndex];
+    _beginReaderPanel();
+    ParagraphCommentSheet.show(
+      context: context,
+      bookId: widget.book.bookId,
+      chapterId: '',
+      paraIndex: 0,
+      paraText: '',
+      chapterTitle: widget.book.bookName,
+      isBookReview: true,
+      backgroundColor: theme.backgroundColor,
+      textColor: theme.textColor,
+      secondaryColor: theme.secondaryColor,
+      highlightColor: theme.highlightColor,
+    ).whenComplete(_endReaderPanel);
   }
 
   Future<void> _startImmersiveReading({int? chapterIndex}) async {

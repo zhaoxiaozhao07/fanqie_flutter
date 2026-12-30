@@ -49,14 +49,19 @@ class FanqieBackendEngine {
   FanqieBackendEngine({
     http.Client? client,
     ReaderCacheService? cache,
+    FanqieMobileGateway? mobileGateway,
     Future<String?> Function(String)? chapterLoader,
     Future<OnlineChapter?> Function(String)? chapterDocumentLoader,
   }) : _client = client ?? http.Client(),
+       _mobileGateway = mobileGateway ?? FanqieMobileGateway(),
+       _allowMobileDetailFallback = mobileGateway != null || client == null,
        readerCache = cache ?? ReaderCacheService(),
        _chapterLoader = chapterLoader,
        _chapterDocumentLoader = chapterDocumentLoader;
 
   final http.Client _client;
+  final FanqieMobileGateway _mobileGateway;
+  final bool _allowMobileDetailFallback;
   final ReaderCacheService readerCache;
   final Future<String?> Function(String)? _chapterLoader;
   final Future<OnlineChapter?> Function(String)? _chapterDocumentLoader;
@@ -401,11 +406,12 @@ class FanqieBackendEngine {
     }
   }
 
-  /// 3. 书籍详情接口
+  /// 3. 书籍详情接口（网页详情主通道 + 移动端官方详情补齐评分/兜底）
   Future<Book?> getBookDetail(String bookId) async {
     final cleanId = bookId.trim();
     if (cleanId.isEmpty) return null;
 
+    Book? webBook;
     final uri = Uri.parse('https://fanqienovel.com/page/$cleanId');
     try {
       final response = await _client
@@ -416,62 +422,63 @@ class FanqieBackendEngine {
         final state = _extractInitialState(html);
         if (state != null && state['page'] is Map) {
           final p = state['page'] as Map<String, dynamic>;
-          if (p['bookId']?.toString() != cleanId ||
-              (p['bookName']?.toString() ?? '').isEmpty) {
-            return null;
+          if (p['bookId']?.toString() == cleanId &&
+              (p['bookName']?.toString() ?? '').isNotEmpty) {
+            String cat = p['category']?.toString() ?? '';
+            if (cat.isEmpty && p['categoryV2'] != null) {
+              try {
+                final catObj = json.decode(p['categoryV2'].toString());
+                if (catObj is List &&
+                    catObj.isNotEmpty &&
+                    catObj.first is Map) {
+                  cat = catObj.first['Name']?.toString() ?? '';
+                }
+              } catch (_) {}
+            }
+
+            final statusVal = p['creationStatus'] ?? p['status'] ?? 1;
+            final creationStatus = statusVal.toString() == '1' ? '连载中' : '完结';
+
+            final decryptedName = FontDecryptor.decryptText(
+              p['bookName']?.toString() ?? '',
+            );
+            final decryptedAuthor = FontDecryptor.decryptText(
+              p['author']?.toString() ?? '',
+            );
+            final decryptedAbstract = FontDecryptor.decryptText(
+              p['abstract']?.toString() ?? '',
+            );
+            final decryptedCat = FontDecryptor.decryptText(cat);
+
+            final itemIds =
+                (p['itemIds'] as List?)?.map((e) => e.toString()).toList() ??
+                [];
+            final chapterVols = p['chapterListWithVolume'] as List? ?? [];
+
+            // 保存详情元数据以便获取完整目录
+            _detailCache[cleanId] = {
+              'chapterListWithVolume': chapterVols,
+              'allItemIds': itemIds,
+            };
+
+            webBook = Book(
+              bookId: p['bookId']?.toString() ?? cleanId,
+              bookName: decryptedName.isNotEmpty ? decryptedName : '未知书名',
+              author: decryptedAuthor.isNotEmpty ? decryptedAuthor : '未知作者',
+              abstract: decryptedAbstract,
+              category: decryptedCat,
+              thumbUrl: p['thumbUrl']?.toString() ?? p['thumbUri']?.toString(),
+              wordNumber: int.tryParse(p['wordNumber']?.toString() ?? '0') ?? 0,
+              serialCount:
+                  int.tryParse(
+                    p['chapterTotal']?.toString() ?? '${itemIds.length}',
+                  ) ??
+                  itemIds.length,
+              creationStatus: creationStatus,
+              tags: decryptedCat.isNotEmpty ? [decryptedCat] : [],
+              score: p['score']?.toString(),
+            );
           }
-
-          String cat = p['category']?.toString() ?? '';
-          if (cat.isEmpty && p['categoryV2'] != null) {
-            try {
-              final catObj = json.decode(p['categoryV2'].toString());
-              if (catObj is List && catObj.isNotEmpty && catObj.first is Map) {
-                cat = catObj.first['Name']?.toString() ?? '';
-              }
-            } catch (_) {}
-          }
-
-          final statusVal = p['creationStatus'] ?? p['status'] ?? 1;
-          final creationStatus = statusVal.toString() == '1' ? '连载中' : '完结';
-
-          final decryptedName = FontDecryptor.decryptText(
-            p['bookName']?.toString() ?? '',
-          );
-          final decryptedAuthor = FontDecryptor.decryptText(
-            p['author']?.toString() ?? '',
-          );
-          final decryptedAbstract = FontDecryptor.decryptText(
-            p['abstract']?.toString() ?? '',
-          );
-          final decryptedCat = FontDecryptor.decryptText(cat);
-
-          final itemIds =
-              (p['itemIds'] as List?)?.map((e) => e.toString()).toList() ?? [];
-          final chapterVols = p['chapterListWithVolume'] as List? ?? [];
-
-          // 保存详情元数据以便获取完整目录
-          _detailCache[cleanId] = {
-            'chapterListWithVolume': chapterVols,
-            'allItemIds': itemIds,
-          };
-
-          return Book(
-            bookId: p['bookId']?.toString() ?? cleanId,
-            bookName: decryptedName.isNotEmpty ? decryptedName : '未知书名',
-            author: decryptedAuthor.isNotEmpty ? decryptedAuthor : '未知作者',
-            abstract: decryptedAbstract,
-            category: decryptedCat,
-            thumbUrl: p['thumbUrl']?.toString() ?? p['thumbUri']?.toString(),
-            wordNumber: int.tryParse(p['wordNumber']?.toString() ?? '0') ?? 0,
-            serialCount:
-                int.tryParse(
-                  p['chapterTotal']?.toString() ?? '${itemIds.length}',
-                ) ??
-                itemIds.length,
-            creationStatus: creationStatus,
-            tags: decryptedCat.isNotEmpty ? [decryptedCat] : [],
-            score: p['score']?.toString(),
-          );
         }
       }
     } catch (e) {
@@ -479,7 +486,47 @@ class FanqieBackendEngine {
         debugPrint('FanqieBackendEngine getBookDetail error: $e');
       }
     }
-    return null;
+
+    if (!_allowMobileDetailFallback) return webBook;
+
+    final needsEnrichment =
+        webBook == null ||
+        webBook.score == null ||
+        webBook.score!.trim().isEmpty ||
+        (webBook.abstract?.trim().isEmpty ?? true);
+    if (!needsEnrichment) return webBook;
+
+    final mobileBook = await _mobileGateway.fetchBookDetail(cleanId);
+    if (mobileBook == null) return webBook;
+    if (webBook == null) return mobileBook;
+
+    final webTags = webBook.tags ?? const <String>[];
+    final mobileTags = mobileBook.tags ?? const <String>[];
+    return Book(
+      bookId: webBook.bookId,
+      bookName: webBook.bookName,
+      author: webBook.author,
+      abstract: (webBook.abstract?.trim().isNotEmpty ?? false)
+          ? webBook.abstract
+          : mobileBook.abstract,
+      category: (webBook.category?.trim().isNotEmpty ?? false)
+          ? webBook.category
+          : mobileBook.category,
+      thumbUrl: (webBook.thumbUrl?.trim().isNotEmpty ?? false)
+          ? webBook.thumbUrl
+          : mobileBook.thumbUrl,
+      wordNumber: webBook.wordNumber > 0
+          ? webBook.wordNumber
+          : mobileBook.wordNumber,
+      serialCount: webBook.serialCount > 0
+          ? webBook.serialCount
+          : mobileBook.serialCount,
+      creationStatus: webBook.creationStatus,
+      tags: mobileTags.length > webTags.length ? mobileTags : webTags,
+      score: (webBook.score?.trim().isNotEmpty ?? false)
+          ? webBook.score
+          : mobileBook.score,
+    );
   }
 
   /// Catalog loading must not depend on whether the detail/marketing HTML page
@@ -600,8 +647,6 @@ class FanqieBackendEngine {
       'allItemIds': chapters.map((c) => c.itemId).toList(),
     };
   }
-
-  final FanqieMobileGateway _mobileGateway = FanqieMobileGateway();
 
   Future<OnlineChapter?> _fetchDocument(
     String id, {

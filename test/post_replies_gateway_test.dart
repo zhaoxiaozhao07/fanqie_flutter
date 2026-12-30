@@ -25,13 +25,15 @@ class _Response extends Fake implements HttpClientResponse {
 class _Request extends Fake implements HttpClientRequest {
   @override
   final Uri uri;
+  final bool isPost;
   final Future<HttpClientResponse> Function(_Request) respond;
   final bytes = <int>[];
   @override
   final _Headers headers = _Headers();
-  _Request(this.uri, this.respond);
-  Map<String, dynamic> get body =>
-      jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+  _Request(this.uri, this.isPost, this.respond);
+  Map<String, dynamic> get body => bytes.isEmpty
+      ? const {}
+      : jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
   @override
   void add(List<int> data) => bytes.addAll(data);
   @override
@@ -42,44 +44,47 @@ class _Client extends Fake implements HttpClient {
   final Future<HttpClientResponse> Function(_Request) respond;
   final requests = <_Request>[];
   _Client(this.respond);
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri uri) async {
+    final request = _Request(uri, false, respond);
+    requests.add(request);
+    return request;
+  }
+
   @override
   Future<HttpClientRequest> postUrl(Uri uri) async {
-    final request = _Request(uri, respond);
+    final request = _Request(uri, true, respond);
     requests.add(request);
     return request;
   }
 }
 
-Map<String, dynamic> _postComments({Object hasMore = true}) => {
+Map<String, dynamic> _postComments({
+  Object hasMore = true,
+  int nextOffset = 20,
+}) => {
   'code': 0,
   'data': {
-    'common_list_info': {
-      'cursor': '{"session_id":"fixture-session","offset":20}',
-      'has_more': hasMore,
-      'total': 24,
-    },
-    'data_list': [
+    'count': 24,
+    'has_more': hasMore,
+    'next_offset': nextOffset,
+    'comment': [
       {
-        'data_type': 4,
-        'comment': {
-          'comment_id': 'root-comment',
-          'common': {
-            'group_id': 'post',
-            'service_id': 11,
-            'create_timestamp': 1700000000,
-            'content': {
-              'text': '第一条帖子回复 @作者',
-              'image_data_list': [
-                {'url': 'https://example.com/reply.png'},
-              ],
-            },
-            'user_info': {
-              'base_info': {'user_name': '测试作者', 'user_id': 'test-author'},
-              'user_tag': {'is_author': true},
-            },
-          },
-          'stat': {'digg_count': 3, 'reply_count': 2},
+        'comment_id': 'root-comment',
+        'group_id': 'post',
+        'create_timestamp': 1700000000,
+        'text': '第一条帖子回复 @作者',
+        'image_data': [
+          {'expand_web_url': 'https://example.com/reply.png'},
+        ],
+        'user_info': {
+          'user_name': '测试作者',
+          'user_id': 'test-author',
+          'is_author': true,
         },
+        'digg_count': 3,
+        'reply_count': 2,
       },
     ],
   },
@@ -89,7 +94,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test(
-    'post replies use the post comment protocol and preserve metadata',
+    'post replies use the postdata/comment/v1 protocol and preserve metadata',
     () async {
       final client = _Client((_) async => _Response(_postComments()));
       final page = await FanqieMobileGateway(
@@ -97,6 +102,7 @@ void main() {
       ).fetchPostReplies('post', bookId: 'book');
       expect(page?.total, 24);
       expect(page?.hasMore, true);
+      expect(page?.cursor, '20');
       final reply = page!.replies.single;
       expect(reply.replyId, 'root-comment');
       expect(reply.parentCommentId, 'post');
@@ -106,13 +112,13 @@ void main() {
       expect(reply.images, ['https://example.com/reply.png']);
       expect(reply.diggCount, 3);
       final request = client.requests.single;
-      expect(request.uri.path, '/novel/commentapi/comment/list/post/v1/');
-      expect(request.body['comment_source'], 5);
-      expect(request.body['comment_type'], 11);
-      expect(request.body['group_type'], 3);
-      expect(request.body['server_channel'], 35);
-      expect(request.body['group_id'], 'post');
-      expect((request.body['business_param'] as Map)['book_id'], 'book');
+      expect(request.isPost, false);
+      expect(request.uri.path, '/reading/ugc/postdata/comment/v1');
+      expect(request.uri.queryParameters['post_id'], 'post');
+      expect(request.uri.queryParameters['book_id'], 'book');
+      expect(request.uri.queryParameters['offset'], '0');
+      expect(request.uri.queryParameters['count'], '20');
+      expect(request.uri.queryParameters['version_code'], '74332');
       expect(request.headers.values, contains('x-argus'));
       expect(request.headers.values, isNot(contains('x-ss-stub')));
       expect(CommentReplyItem.fromJson(reply.toJson()).replyCount, 2);
@@ -120,20 +126,41 @@ void main() {
   );
 
   test(
-    'post pagination passes JSON cursors verbatim and deduplicates',
+    'post pagination passes numeric offsets, clamps count and deduplicates',
     () async {
-      final value = _postComments();
-      (value['data']['data_list'] as List).add(value['data']['data_list'][0]);
+      final value = _postComments(nextOffset: 40);
+      (value['data']['comment'] as List).add(value['data']['comment'][0]);
       final client = _Client((_) async => _Response(value));
-      const cursor = '{"session_id":"fixture-session","offset":20}';
       final page = await FanqieMobileGateway(
         client: client,
-      ).fetchPostReplies('post', cursor: cursor, count: 100);
+      ).fetchPostReplies('post', cursor: '20', count: 100);
       expect(page?.replies, hasLength(1));
-      expect(client.requests.single.body['cursor'], cursor);
-      expect(client.requests.single.body['count'], 50);
+      expect(page?.cursor, '40');
+      expect(client.requests.single.uri.queryParameters['offset'], '20');
+      expect(client.requests.single.uri.queryParameters['count'], '50');
     },
   );
+
+  test('empty post with null comment array returns clean empty page', () async {
+    final client = _Client(
+      (_) async => _Response({
+        'code': 0,
+        'data': {
+          'comment': null,
+          'count': 0,
+          'has_more': false,
+          'next_offset': 0,
+        },
+      }),
+    );
+    final page = await FanqieMobileGateway(
+      client: client,
+    ).fetchPostReplies('post');
+    expect(page, isNotNull);
+    expect(page!.replies, isEmpty);
+    expect(page.total, 0);
+    expect(page.hasMore, false);
+  });
 
   for (final flag in [false, 0, '0', 'false']) {
     test('post replies respect terminal has_more=$flag', () async {
@@ -153,10 +180,7 @@ void main() {
       for (final response in [
         _Response({'code': 103001, 'data': {}}),
         _Response({}, 503),
-        _Response({
-          'code': 0,
-          'data': {'data_list': []},
-        }),
+        _Response({'code': 0, 'data': {}}),
       ]) {
         final client = _Client((_) async => response);
         expect(
@@ -168,10 +192,16 @@ void main() {
     },
   );
 
-  test('empty post IDs do not issue network requests', () async {
+  test('empty post IDs or non-numeric cursors do not issue bad requests', () async {
     final client = _Client((_) async => _Response(_postComments()));
     expect(
       await FanqieMobileGateway(client: client).fetchPostReplies(' '),
+      isNull,
+    );
+    expect(
+      await FanqieMobileGateway(
+        client: client,
+      ).fetchPostReplies('post', cursor: 'invalid-cursor'),
       isNull,
     );
     expect(client.requests, isEmpty);
@@ -228,6 +258,7 @@ void main() {
       );
       expect(page.replies.single.isAuthor, true);
       final request = client.requests.single;
+      expect(request.isPost, true);
       expect(request.uri.path, '/novel/commentapi/reply/list/root-comment/v1/');
       expect(request.body['group_id'], 'post');
       expect(request.body['comment_id'], 'root-comment');
@@ -264,7 +295,7 @@ void main() {
     'unknown post reply shapes fail explicitly instead of silently disappearing',
     () async {
       final response = _postComments();
-      response['data']['data_list'] = [
+      response['data']['comment'] = [
         {'data_type': 99},
       ];
       final client = _Client((_) async => _Response(response));

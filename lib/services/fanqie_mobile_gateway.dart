@@ -8,6 +8,7 @@ import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter/foundation.dart';
 import 'package:pointycastle/digests/sm3.dart';
 import 'package:pointycastle/export.dart' as pc;
+import '../models/book.dart';
 import '../models/comment.dart';
 import 'discussion_post_content.dart';
 
@@ -667,24 +668,39 @@ class FanqieMobileGateway {
     return 'https://p3-novel.byteimg.com$head~tplv-1yzifmftcy-expand:$w:0:0.webp';
   }
 
-  /// 从评论数据中提取有效的配图直链
+  /// 从评论数据中提取有效的配图直链（兼容 commentapi 与 reading/ugc 两种结构）
   static List<String> extractCommentImages(dynamic rawImageDataList) {
     final urls = <String>[];
+    final seen = <String>{};
     if (rawImageDataList == null) return urls;
 
-    void processEntry(dynamic item) {
-      if (item is Map) {
-        final webUrl =
-            item['web_url']?.toString() ??
-            item['dynamic_url']?.toString() ??
-            item['url']?.toString();
-        if (webUrl != null && webUrl.isNotEmpty) {
-          urls.add(cleanCommentImageUrl(webUrl));
-        }
+    void addRawUrl(String? raw) {
+      if (raw == null || raw.trim().isEmpty) return;
+      final cleaned = cleanCommentImageUrl(raw);
+      if (cleaned.isNotEmpty && seen.add(cleaned)) {
+        urls.add(cleaned);
       }
     }
 
-    if (rawImageDataList is Map) {
+    void processEntry(dynamic item) {
+      if (item is String) {
+        addRawUrl(item);
+        return;
+      }
+      if (item is Map) {
+        final rawUrl =
+            item['expand_web_url']?.toString() ??
+            item['web_url']?.toString() ??
+            item['web_uri']?.toString() ??
+            item['dynamic_url']?.toString() ??
+            item['url']?.toString();
+        addRawUrl(rawUrl);
+      }
+    }
+
+    if (rawImageDataList is String) {
+      addRawUrl(rawImageDataList);
+    } else if (rawImageDataList is Map) {
       final imgData = rawImageDataList['image_data'];
       if (imgData is List) {
         for (final item in imgData) {
@@ -692,6 +708,8 @@ class FanqieMobileGateway {
         }
       } else if (imgData is Map) {
         processEntry(imgData);
+      } else {
+        processEntry(rawImageDataList);
       }
     } else if (rawImageDataList is List) {
       for (final item in rawImageDataList) {
@@ -701,7 +719,7 @@ class FanqieMobileGateway {
     return urls;
   }
 
-  /// 提取用户身份标签/称号
+  /// 提取用户身份标签/称号（同时兼容嵌套 user_tag 与扁平 user_info）
   static List<String> extractUserTitles(dynamic userTag) {
     final titles = <String>[];
     if (userTag is! Map) return titles;
@@ -714,7 +732,8 @@ class FanqieMobileGateway {
       titles.add('小编');
     }
 
-    final titleInfoList = userTag['user_title_info'];
+    final titleInfoList =
+        userTag['user_title_info'] ?? userTag['user_title_infos'];
     if (titleInfoList is List) {
       for (final t in titleInfoList) {
         if (t is Map) {
@@ -722,7 +741,14 @@ class FanqieMobileGateway {
           if (userTag['is_author'] == true && t['is_author_title'] == true) {
             continue;
           }
-          final zh = t['zh_title']?.toString().trim() ?? '';
+          final labelInfo = t['label_info'] is Map
+              ? t['label_info'] as Map
+              : const {};
+          final zh =
+              (t['zh_title'] ?? t['title_text'] ?? labelInfo['title_text'])
+                  ?.toString()
+                  .trim() ??
+              '';
           if (zh.isNotEmpty && !titles.contains(zh)) {
             titles.add(zh);
             if (titles.length >= 3) break;
@@ -731,7 +757,7 @@ class FanqieMobileGateway {
       }
     }
 
-    final sticker = userTag['sticker'];
+    final sticker = userTag['sticker'] ?? userTag['user_sticker'];
     if (sticker is Map && sticker['is_worn'] == true) {
       final name = sticker['sticker']?['name']?.toString().trim() ?? '';
       if (name.isNotEmpty && !titles.contains(name) && titles.length < 3) {
@@ -739,6 +765,167 @@ class FanqieMobileGateway {
       }
     }
     return titles;
+  }
+
+  /// 解析 reading/ugc 扁平结构的单条评论（用于段评、书评、旧章评与帖子评论）
+  static CommentItem? parseUgcCommentItem(
+    dynamic raw, {
+    String bookId = '',
+    String chapterId = '',
+    int defaultParaIndex = 0,
+    String? defaultParaSrcContent,
+  }) {
+    if (raw is! Map) return null;
+    final comment = raw['comment'] is Map ? raw['comment'] as Map : raw;
+    final cid = comment['comment_id']?.toString() ?? '';
+    if (cid.isEmpty) return null;
+
+    final userInfo = comment['user_info'] is Map
+        ? comment['user_info'] as Map
+        : const {};
+    final baseInfo = userInfo['base_info'] is Map
+        ? userInfo['base_info'] as Map
+        : userInfo;
+    final userTag = userInfo['user_tag'] is Map
+        ? userInfo['user_tag'] as Map
+        : userInfo;
+    final pos = comment['comment_pos'] is Map
+        ? comment['comment_pos'] as Map
+        : const {};
+
+    final images = <String>[
+      ...extractCommentImages(
+        comment['image_data_list'] ??
+            comment['image_data'] ??
+            comment['images'],
+      ),
+    ];
+    if (images.isEmpty) {
+      images.addAll(
+        extractCommentImages(
+          comment['expand_image_url'] ?? comment['image_url'],
+        ),
+      );
+    }
+
+    final titles = extractUserTitles(userTag);
+    final rawAvatar =
+        (baseInfo['user_avatar'] ?? userInfo['expand_user_avatar'])
+            ?.toString() ??
+        '';
+    final avatar = cleanCommentImageUrl(rawAvatar, targetWidth: 144);
+
+    final paraIdx =
+        int.tryParse(
+          (comment['para_index'] ?? pos['start_para_index'])?.toString() ?? '',
+        ) ??
+        defaultParaIndex;
+    final rawScore = int.tryParse(comment['score']?.toString() ?? '');
+    final score = rawScore != null && rawScore > 0 ? rawScore : null;
+    final rawSrc = comment['para_src_content']?.toString().trim();
+    final paraSrc = (rawSrc != null && rawSrc.isNotEmpty)
+        ? rawSrc
+        : (defaultParaSrcContent?.trim().isNotEmpty == true
+              ? defaultParaSrcContent!.trim()
+              : null);
+
+    return CommentItem(
+      id: cid,
+      bookId: bookId.isNotEmpty
+          ? bookId
+          : (comment['book_id']?.toString() ?? ''),
+      chapterId: chapterId.isNotEmpty
+          ? chapterId
+          : (comment['item_id']?.toString() ?? ''),
+      paraIndex: paraIdx,
+      userName: baseInfo['user_name']?.toString() ?? '书友',
+      userId: baseInfo['user_id']?.toString() ?? '',
+      avatar: avatar,
+      isAuthor: userInfo['is_author'] == true || userTag['is_author'] == true,
+      isVip:
+          userInfo['is_vip'] == true ||
+          userInfo['is_pub_vip'] == true ||
+          userInfo['is_story_vip'] == true ||
+          userTag['is_vip'] == true ||
+          userTag['is_blue_vip'] == true,
+      titles: titles,
+      text: comment['text']?.toString() ?? '',
+      images: images,
+      createTime:
+          int.tryParse(comment['create_timestamp']?.toString() ?? '') ?? 0,
+      diggCount: int.tryParse(comment['digg_count']?.toString() ?? '') ?? 0,
+      replyCount:
+          int.tryParse(
+            (comment['reply_count'] ?? comment['reply_cnt'])?.toString() ?? '',
+          ) ??
+          0,
+      score: score,
+      paraSrcContent: paraSrc,
+    );
+  }
+
+  /// 解析 reading/ugc 扁平结构的单条楼中楼回复（供 reply/topic 兜底使用）
+  static CommentReplyItem? parseUgcReplyItem(
+    dynamic raw,
+    String parentCommentId,
+  ) {
+    if (raw is! Map) return null;
+    final rid = raw['reply_id']?.toString() ?? '';
+    if (rid.isEmpty) return null;
+
+    final userInfo = raw['user_info'] is Map
+        ? raw['user_info'] as Map
+        : const {};
+    final baseInfo = userInfo['base_info'] is Map
+        ? userInfo['base_info'] as Map
+        : userInfo;
+    final userTag = userInfo['user_tag'] is Map
+        ? userInfo['user_tag'] as Map
+        : userInfo;
+    final target = raw['reply_to_user_info'] is Map
+        ? raw['reply_to_user_info'] as Map
+        : const {};
+    final targetBase = target['base_info'] is Map
+        ? target['base_info'] as Map
+        : target;
+    final targetName = targetBase['user_name']?.toString() ?? '';
+    final rawParentReply = raw['reply_to_reply_id']?.toString();
+    final parentReplyId = (rawParentReply != null &&
+            rawParentReply.isNotEmpty &&
+            rawParentReply != '0')
+        ? rawParentReply
+        : null;
+
+    final images = <String>[
+      ...extractCommentImages(
+        raw['image_data_list'] ?? raw['image_data'] ?? raw['images'],
+      ),
+    ];
+    if (images.isEmpty) {
+      images.addAll(
+        extractCommentImages(raw['expand_image_url'] ?? raw['image_url']),
+      );
+    }
+
+    final rawAvatar =
+        (baseInfo['user_avatar'] ?? userInfo['expand_user_avatar'])
+            ?.toString() ??
+        '';
+    return CommentReplyItem(
+      replyId: rid,
+      parentCommentId: parentCommentId,
+      parentReplyId: parentReplyId,
+      replyToUserName: targetName.isNotEmpty ? targetName : null,
+      userName: baseInfo['user_name']?.toString() ?? '书友',
+      userId: baseInfo['user_id']?.toString() ?? '',
+      avatar: cleanCommentImageUrl(rawAvatar, targetWidth: 144),
+      isAuthor: userInfo['is_author'] == true || userTag['is_author'] == true,
+      titles: extractUserTitles(userTag),
+      text: raw['text']?.toString() ?? '',
+      images: images,
+      createTime: int.tryParse(raw['create_timestamp']?.toString() ?? '') ?? 0,
+      diggCount: int.tryParse(raw['digg_count']?.toString() ?? '') ?? 0,
+    );
   }
 
   /// 解析单条评论
@@ -866,8 +1053,81 @@ class FanqieMobileGateway {
     );
   }
 
-  /// 1. 获取章节内各段评论数量统计 (idea/list)
-  Future<ChapterCommentStats?> fetchChapterCommentStats(String itemId) async {
+  /// 0. 获取官方移动端书籍详情元数据（补齐评分、完整标签、简介及网页详情兜底）
+  Future<Book?> fetchBookDetail(String bookId) async {
+    final cleanId = bookId.trim();
+    if (cleanId.isEmpty || cleanId.startsWith('local_')) return null;
+
+    final uri = Uri.https(
+      'reading.snssdk.com',
+      '/reading/bookapi/detail/v/',
+      _buildCommonParams(extra: {'book_id': cleanId}),
+    );
+    final sigHeaders = signRequest(uri.toString());
+
+    try {
+      final req = await _client.getUrl(uri).timeout(const Duration(seconds: 8));
+      req.headers.set('User-Agent', userAgent);
+      for (final e in sigHeaders.entries) {
+        req.headers.set(e.key, e.value);
+      }
+      final res = await req.close().timeout(const Duration(seconds: 8));
+      if (res.statusCode != 200) return null;
+      final respBytes = await res.fold<List<int>>([], (a, b) => a..addAll(b));
+      final jsonStr = utf8.decode(respBytes, allowMalformed: true);
+      if (jsonStr.isEmpty) return null;
+      final j = jsonDecode(jsonStr);
+      if (j is! Map || j['code'] != 0 || j['data'] is! Map) return null;
+      final d = j['data'] as Map;
+      final name = d['book_name']?.toString().trim() ?? '';
+      if (name.isEmpty) return null;
+
+      final rawTags = d['tags']?.toString().trim() ?? '';
+      final parsedTags = rawTags
+          .split(',')
+          .map((t) => t.trim())
+          .where((t) => t.isNotEmpty)
+          .toList();
+      final category = d['category']?.toString().trim() ?? '';
+      final tags = parsedTags.isNotEmpty
+          ? parsedTags
+          : (category.isNotEmpty ? [category] : const <String>[]);
+      final rawScore = d['score']?.toString().trim() ?? '';
+      final score = (rawScore.isNotEmpty && rawScore != '0' && rawScore != '0.0')
+          ? rawScore
+          : null;
+      final statusVal = d['creation_status']?.toString();
+      final creationStatus = statusVal == '1' ? '连载中' : '完结';
+
+      return Book(
+        bookId: d['book_id']?.toString() ?? cleanId,
+        bookName: name,
+        author: d['author']?.toString().trim().isNotEmpty == true
+            ? d['author'].toString().trim()
+            : '未知作者',
+        abstract: d['abstract']?.toString(),
+        category: category.isNotEmpty ? category : null,
+        thumbUrl:
+            d['thumb_url']?.toString() ?? d['expand_thumb_url']?.toString(),
+        wordNumber: int.tryParse(d['word_number']?.toString() ?? '0') ?? 0,
+        serialCount: int.tryParse(d['serial_count']?.toString() ?? '0') ?? 0,
+        creationStatus: creationStatus,
+        tags: tags,
+        score: score,
+      );
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('FanqieMobileGateway fetchBookDetail error: $e');
+      }
+      return null;
+    }
+  }
+
+  /// 1. 获取章节内各段评论数量统计 (idea/list 主通道 + reading/ugc/idea/list 兜底)
+  Future<ChapterCommentStats?> fetchChapterCommentStats(
+    String itemId, {
+    String? bookId,
+  }) async {
     final cleanId = itemId.trim();
     if (cleanId.isEmpty) return null;
 
@@ -923,7 +1183,72 @@ class FanqieMobileGateway {
         debugPrint('FanqieMobileGateway fetchChapterCommentStats error: $e');
       }
     }
-    return null;
+
+    return _fetchChapterCommentStatsViaUgc(cleanId, bookId: bookId);
+  }
+
+  /// 备用通道：通过 reading/ugc/idea/list/v/ 获取章节段评计数
+  Future<ChapterCommentStats?> _fetchChapterCommentStatsViaUgc(
+    String itemId, {
+    String? bookId,
+  }) async {
+    final cleanBookId = bookId?.trim() ?? '';
+    final uri = Uri.https(
+      'reading.snssdk.com',
+      '/reading/ugc/idea/list/v/',
+      _buildCommonParams(
+        extra: {
+          'item_id': itemId,
+          'item_version': '0',
+          if (cleanBookId.isNotEmpty) 'book_id': cleanBookId,
+        },
+      ),
+    );
+    final sigHeaders = signRequest(uri.toString());
+
+    try {
+      final req = await _client.getUrl(uri).timeout(const Duration(seconds: 8));
+      req.headers.set('User-Agent', userAgent);
+      for (final e in sigHeaders.entries) {
+        req.headers.set(e.key, e.value);
+      }
+      final res = await req.close().timeout(const Duration(seconds: 8));
+      if (res.statusCode != 200) return null;
+      final respBytes = await res.fold<List<int>>([], (a, b) => a..addAll(b));
+      final jsonStr = utf8.decode(respBytes, allowMalformed: true);
+      if (jsonStr.isEmpty) return null;
+      final j = jsonDecode(jsonStr);
+      if (j is! Map || j['code'] != 0 || j['data'] is! Map) return null;
+      final ideaData = (j['data'] as Map)['idea_data'];
+      if (ideaData is! Map) return null;
+
+      final counts = <int, int>{};
+      var total = 0;
+      for (final entry in ideaData.entries) {
+        final pIdx = int.tryParse(entry.key.toString());
+        final val = entry.value;
+        final c = val is Map
+            ? int.tryParse(
+                    (val['idea_count'] ?? val['count'])?.toString() ?? '0',
+                  ) ??
+                  0
+            : 0;
+        if (pIdx != null && c > 0) {
+          counts[pIdx] = c;
+          total += c;
+        }
+      }
+      return ChapterCommentStats(
+        chapterId: itemId,
+        counts: counts,
+        totalCount: total,
+      );
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('FanqieMobileGateway _fetchChapterCommentStatsViaUgc error: $e');
+      }
+      return null;
+    }
   }
 
   /// Official chapter discussions include both chapter comments and forum posts.
@@ -1284,8 +1609,8 @@ class FanqieMobileGateway {
     return null;
   }
 
-  /// 2. 获取指定段落的评论列表 (comment/list)
-  /// 当 paraIndex 为 null 时，拉取整章所有段落的热门/最新评论汇总
+  /// 2. 获取指定段落的评论列表 (reading/ugc/idea/comment_list/v/)
+  /// 当 paraIndex 为 null 时，从章节热门段落汇总拉取段评
   Future<CommentPageData?> fetchParagraphComments(
     String bookId,
     String itemId,
@@ -1298,43 +1623,44 @@ class FanqieMobileGateway {
     final cleanBookId = bookId.trim();
     if (cleanItemId.isEmpty) return null;
 
-    final queryParams = _buildCommonParams();
+    if (paraIndex == null) {
+      return _fetchAggregatedChapterParagraphComments(
+        cleanBookId,
+        cleanItemId,
+        sort: sort,
+        count: count,
+      );
+    }
+
+    final parsedOffset = cursor.isEmpty ? 0 : int.tryParse(cursor);
+    if (parsedOffset == null || parsedOffset < 0) return null;
+    final pageSize = count.clamp(1, 50);
+
     final uri = Uri.https(
       'reading.snssdk.com',
-      '/novel/commentapi/comment/list/$cleanItemId/v1/',
-      queryParams,
+      '/reading/ugc/idea/comment_list/v/',
+      _buildCommonParams(
+        extra: {
+          if (cleanBookId.isNotEmpty) 'book_id': cleanBookId,
+          'item_id': cleanItemId,
+          'para_index': paraIndex.toString(),
+          'item_version': '0',
+          'count': pageSize.toString(),
+          'offset': parsedOffset.toString(),
+          'sort': sort == 3 ? '3' : '1',
+        },
+      ),
     );
-
-    final bodyMap = {
-      'chapter_id': cleanItemId,
-      'comment_source': 2,
-      'comment_type': 1,
-      'group_type': 15,
-      'count': count.clamp(1, 50),
-      'sort': sort,
-      'cursor': cursor,
-      'business_param': {
-        'book_id': cleanBookId,
-        'item_version': '0',
-        if (paraIndex != null) 'para_index': paraIndex,
-      },
-    };
-
-    final bodyBytes = utf8.encode(jsonEncode(bodyMap));
-    final sigHeaders = signRequest(uri.toString(), body: bodyBytes);
+    final sigHeaders = signRequest(uri.toString());
 
     try {
       final req = await _client
-          .postUrl(uri)
+          .getUrl(uri)
           .timeout(const Duration(seconds: 10));
       req.headers.set('User-Agent', userAgent);
-      req.headers.set('Content-Type', 'application/json; charset=utf-8');
       for (final e in sigHeaders.entries) {
-        // 段评列表禁止携带 x-ss-stub，否则上游直接报 110001
-        if (e.key == 'x-ss-stub') continue;
         req.headers.set(e.key, e.value);
       }
-      req.add(bodyBytes);
 
       final res = await req.close().timeout(const Duration(seconds: 10));
       if (res.statusCode == 200) {
@@ -1342,32 +1668,43 @@ class FanqieMobileGateway {
         final jsonStr = utf8.decode(respBytes, allowMalformed: true);
         if (jsonStr.isNotEmpty) {
           final j = jsonDecode(jsonStr);
-          if (j is Map && j['code'] == 0 && j['data'] is Map) {
+          if (j is Map &&
+              (j['code'] == 0 || j['status_code'] == 0) &&
+              j['data'] is Map) {
             final d = j['data'] as Map;
-            final dataList = d['data_list'] as List<dynamic>? ?? const [];
-            final info =
-                d['common_list_info'] as Map<String, dynamic>? ?? const {};
-
+            final rawList = d['comments'] as List<dynamic>? ?? const [];
+            final paraSrc = d['para_src_content']?.toString();
             final comments = <CommentItem>[];
-            for (final item in dataList) {
-              final parsed = parseCommentItem(
+            final seen = <String>{};
+            for (final item in rawList) {
+              final parsed = parseUgcCommentItem(
                 item,
                 bookId: cleanBookId,
                 chapterId: cleanItemId,
-                defaultParaIndex: paraIndex ?? 0,
+                defaultParaIndex: paraIndex,
+                defaultParaSrcContent: paraSrc,
               );
-              if (parsed != null) {
+              if (parsed != null && seen.add(parsed.id)) {
                 comments.add(parsed);
               }
             }
 
+            final total =
+                int.tryParse(d['count']?.toString() ?? '') ?? comments.length;
+            final rawNextOffset = int.tryParse(
+              d['next_offset']?.toString() ?? '',
+            );
+            final nextOffset =
+                rawNextOffset != null && rawNextOffset > parsedOffset
+                ? rawNextOffset
+                : parsedOffset + rawList.length;
+            final hasMore = _moreFlag(d['has_more']);
+
             return CommentPageData(
               comments: comments,
-              cursor: info['cursor']?.toString() ?? '',
-              hasMore: info['has_more'] == true,
-              total:
-                  int.tryParse(info['total']?.toString() ?? '') ??
-                  comments.length,
+              cursor: nextOffset.toString(),
+              hasMore: hasMore,
+              total: total,
             );
           }
         }
@@ -1380,8 +1717,62 @@ class FanqieMobileGateway {
     return null;
   }
 
-  /// Replies shown beneath a forum post are comments on that post, not chapter
-  /// reply/list entries. Source/type/group/channel must match the post protocol.
+  /// 全章聚合段评回退：当调用方未指定具体段落时，汇总本章热门段落评论
+  Future<CommentPageData?> _fetchAggregatedChapterParagraphComments(
+    String bookId,
+    String itemId, {
+    int sort = 1,
+    int count = 20,
+  }) async {
+    final pageSize = count.clamp(1, 50);
+    final stats = await fetchChapterCommentStats(itemId, bookId: bookId);
+    final topParas = <int>[];
+    if (stats != null && stats.counts.isNotEmpty) {
+      final sorted = stats.counts.entries.toList()
+        ..sort((a, b) => b.value.compareTo(a.value));
+      topParas.addAll(sorted.take(3).map((e) => e.key));
+    } else {
+      topParas.add(0);
+    }
+
+    final pages = await Future.wait(
+      topParas.map(
+        (idx) => fetchParagraphComments(
+          bookId,
+          itemId,
+          idx,
+          sort: sort,
+          count: pageSize,
+        ),
+      ),
+    );
+
+    final validPages = pages.whereType<CommentPageData>().toList();
+    if (validPages.isEmpty) return null;
+
+    final merged = <CommentItem>[];
+    final seen = <String>{};
+    for (final page in validPages) {
+      for (final comment in page.comments) {
+        if (seen.add(comment.id)) merged.add(comment);
+      }
+    }
+    if (sort == 3) {
+      merged.sort((a, b) => b.createTime.compareTo(a.createTime));
+    } else {
+      merged.sort((a, b) => b.diggCount.compareTo(a.diggCount));
+    }
+    final limited = merged.take(pageSize).toList();
+    return CommentPageData(
+      comments: limited,
+      cursor: '',
+      hasMore: false,
+      total: stats?.totalCount ?? limited.length,
+    );
+  }
+
+  /// 帖子一级回复：通过官方 /reading/ugc/postdata/comment/v1 拉取帖子评论，
+  /// 保留每条评论的 replyCount 供二级楼中楼展开。
   Future<CommentReplyPageData?> fetchPostReplies(
     String postId, {
     String bookId = '',
@@ -1390,32 +1781,34 @@ class FanqieMobileGateway {
   }) async {
     final id = postId.trim();
     if (id.isEmpty) return null;
+    final parsedOffset = cursor.isEmpty ? 0 : int.tryParse(cursor);
+    if (parsedOffset == null || parsedOffset < 0) return null;
+
+    final cleanBookId = bookId.trim();
     final data = await _discussionRequest(
-      '/novel/commentapi/comment/list/$id/v1/',
-      body: {
-        'group_id': id,
-        'comment_source': 5,
-        'comment_type': 11,
-        'group_type': 3,
-        'server_channel': 35,
-        'sort': 1,
-        'count': count.clamp(1, 50),
-        'cursor': cursor,
-        'business_param': {
-          if (bookId.isNotEmpty) 'book_id': bookId,
-          'need_count': true,
-          'fold_type': 1,
-        },
+      '/reading/ugc/postdata/comment/v1',
+      query: {
+        'post_id': id,
+        if (cleanBookId.isNotEmpty) 'book_id': cleanBookId,
+        'count': count.clamp(1, 50).toString(),
+        'offset': parsedOffset.toString(),
       },
     );
-    if (data?['data_list'] is! List || data?['common_list_info'] is! Map) {
+    if (data == null ||
+        (!data.containsKey('comment') && !data.containsKey('count'))) {
       return null;
     }
-    final info = data!['common_list_info'] as Map;
+
+    final rawList = data['comment'];
+    if (rawList != null && rawList is! List) return null;
+    final items = rawList is List ? rawList : const <dynamic>[];
+
     final replies = <CommentReplyItem>[];
     final seen = <String>{};
-    for (final raw in data['data_list'] as List) {
-      final comment = parseCommentItem(raw, bookId: bookId);
+    for (final raw in items) {
+      final comment =
+          parseUgcCommentItem(raw, bookId: cleanBookId) ??
+          parseCommentItem(raw, bookId: cleanBookId);
       if (comment == null) return null;
       if (!seen.add(comment.id)) continue;
       replies.add(
@@ -1435,11 +1828,22 @@ class FanqieMobileGateway {
         ),
       );
     }
+
+    final rawNextOffset = int.tryParse(data['next_offset']?.toString() ?? '');
+    final nextOffset = rawNextOffset != null && rawNextOffset > parsedOffset
+        ? rawNextOffset
+        : parsedOffset + items.length;
+    final total =
+        int.tryParse(
+          (data['count'] ?? data['comment_cnt'])?.toString() ?? '',
+        ) ??
+        replies.length;
+
     return CommentReplyPageData(
       replies: replies,
-      cursor: info['cursor']?.toString() ?? '',
-      hasMore: _moreFlag(info['has_more']),
-      total: int.tryParse(info['total']?.toString() ?? '') ?? replies.length,
+      cursor: nextOffset.toString(),
+      hasMore: _moreFlag(data['has_more']),
+      total: total,
     );
   }
 
@@ -1488,14 +1892,19 @@ class FanqieMobileGateway {
     );
   }
 
-  /// 3. 获取楼中楼二级回复列表 (reply/list)
+  /// 3. 获取楼中楼二级回复列表 (reply/list 主通道 + reading/ugc/reply/topic 兜底)
+  /// 书评二级回复需传 isBookReview=true（comment_type=2, group_type=1）
   Future<CommentReplyPageData?> fetchCommentReplies(
     String commentId, {
+    String bookId = '',
+    bool isBookReview = false,
     String cursor = '',
     int count = 20,
   }) async {
     final cleanId = commentId.trim();
     if (cleanId.isEmpty) return null;
+    final cleanBookId = bookId.trim();
+    final pageSize = count.clamp(1, 50);
 
     final queryParams = _buildCommonParams();
     final uri = Uri.https(
@@ -1504,13 +1913,16 @@ class FanqieMobileGateway {
       queryParams,
     );
 
-    final bodyMap = {
+    final bodyMap = <String, dynamic>{
       'comment_id': cleanId,
+      if (isBookReview && cleanBookId.isNotEmpty) 'group_id': cleanBookId,
       'comment_source': 5,
-      'comment_type': 1,
-      'group_type': 15,
-      'count': count.clamp(1, 50),
+      'comment_type': isBookReview ? 2 : 1,
+      'group_type': isBookReview ? 1 : 15,
+      'count': pageSize,
       'cursor': cursor,
+      if (isBookReview && cleanBookId.isNotEmpty)
+        'business_param': {'book_id': cleanBookId, 'need_count': true},
     };
 
     final bodyBytes = utf8.encode(jsonEncode(bodyMap));
@@ -1543,9 +1955,10 @@ class FanqieMobileGateway {
                 const {};
 
             final replies = <CommentReplyItem>[];
+            final seen = <String>{};
             for (final item in replyList) {
               final parsed = parseReplyItem(item, cleanId);
-              if (parsed != null) {
+              if (parsed != null && seen.add(parsed.replyId)) {
                 replies.add(parsed);
               }
             }
@@ -1553,7 +1966,7 @@ class FanqieMobileGateway {
             return CommentReplyPageData(
               replies: replies,
               cursor: info['cursor']?.toString() ?? '',
-              hasMore: info['has_more'] == true,
+              hasMore: _moreFlag(info['has_more']),
               total:
                   int.tryParse(info['total']?.toString() ?? '') ??
                   replies.length,
@@ -1566,10 +1979,95 @@ class FanqieMobileGateway {
         debugPrint('FanqieMobileGateway fetchCommentReplies error: $e');
       }
     }
-    return null;
+
+    return _fetchCommentRepliesViaUgc(
+      cleanId,
+      bookId: cleanBookId,
+      isBookReview: isBookReview,
+      cursor: cursor,
+      count: pageSize,
+    );
   }
 
-  /// 4. 获取全书书评列表 (书籍详情页)
+  /// 备用通道：通过 /reading/ugc/reply/topic/v/ 拉取评论二级回复
+  Future<CommentReplyPageData?> _fetchCommentRepliesViaUgc(
+    String commentId, {
+    String bookId = '',
+    bool isBookReview = false,
+    String cursor = '',
+    int count = 20,
+  }) async {
+    final parsedOffset = cursor.isEmpty ? 0 : int.tryParse(cursor);
+    if (parsedOffset == null || parsedOffset < 0) return null;
+
+    final uri = Uri.https(
+      'reading.snssdk.com',
+      '/reading/ugc/reply/topic/v/',
+      _buildCommonParams(
+        extra: {
+          'comment_id': commentId,
+          if (bookId.isNotEmpty) 'book_id': bookId,
+          if (isBookReview && bookId.isNotEmpty) 'group_id': bookId,
+          'service_id': isBookReview ? '2' : '1',
+          'offset': parsedOffset.toString(),
+          'count': count.clamp(1, 50).toString(),
+        },
+      ),
+    );
+    final sigHeaders = signRequest(uri.toString());
+
+    try {
+      final req = await _client
+          .getUrl(uri)
+          .timeout(const Duration(seconds: 10));
+      req.headers.set('User-Agent', userAgent);
+      for (final e in sigHeaders.entries) {
+        req.headers.set(e.key, e.value);
+      }
+
+      final res = await req.close().timeout(const Duration(seconds: 10));
+      if (res.statusCode != 200) return null;
+      final respBytes = await res.fold<List<int>>([], (a, b) => a..addAll(b));
+      final jsonStr = utf8.decode(respBytes, allowMalformed: true);
+      if (jsonStr.isEmpty) return null;
+      final j = jsonDecode(jsonStr);
+      if (j is! Map || j['code'] != 0 || j['data'] is! Map) return null;
+      final d = j['data'] as Map;
+      final rawList = d['reply_list'] as List<dynamic>? ?? const [];
+
+      final replies = <CommentReplyItem>[];
+      final seen = <String>{};
+      for (final item in rawList) {
+        final parsed =
+            parseUgcReplyItem(item, commentId) ??
+            parseReplyItem(item, commentId);
+        if (parsed != null && seen.add(parsed.replyId)) {
+          replies.add(parsed);
+        }
+      }
+
+      final rawNextOffset = int.tryParse(d['next_offset']?.toString() ?? '');
+      final nextOffset = rawNextOffset != null && rawNextOffset > parsedOffset
+          ? rawNextOffset
+          : parsedOffset + rawList.length;
+      final total =
+          int.tryParse(d['count']?.toString() ?? '') ?? replies.length;
+
+      return CommentReplyPageData(
+        replies: replies,
+        cursor: nextOffset.toString(),
+        hasMore: _moreFlag(d['has_more']),
+        total: total,
+      );
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('FanqieMobileGateway _fetchCommentRepliesViaUgc error: $e');
+      }
+      return null;
+    }
+  }
+
+  /// 4. 获取全书书评列表 (reading/ugc/novel_comment/book/v/)
   Future<CommentPageData?> fetchBookReviews(
     String bookId, {
     int sort = 1, // 1=最热, 3=最新
@@ -1578,43 +2076,32 @@ class FanqieMobileGateway {
   }) async {
     final cleanBookId = bookId.trim();
     if (cleanBookId.isEmpty) return null;
+    final parsedOffset = cursor.isEmpty ? 0 : int.tryParse(cursor);
+    if (parsedOffset == null || parsedOffset < 0) return null;
+    final pageSize = count.clamp(1, 50);
 
-    final queryParams = _buildCommonParams();
     final uri = Uri.https(
       'reading.snssdk.com',
-      '/novel/commentapi/comment/list/$cleanBookId/v1/',
-      queryParams,
+      '/reading/ugc/novel_comment/book/v/',
+      _buildCommonParams(
+        extra: {
+          'book_id': cleanBookId,
+          'count': pageSize.toString(),
+          'offset': parsedOffset.toString(),
+          'sort': sort == 3 ? 'time' : '1',
+        },
+      ),
     );
-
-    final bodyMap = {
-      'business_param': {
-        'book_id': cleanBookId,
-        'need_count': true,
-        'fold_type': 1,
-      },
-      'comment_source': 1,
-      'comment_type': 2,
-      'count': count.clamp(1, 50),
-      'group_id': cleanBookId,
-      'group_type': 1,
-      'server_channel': 5,
-      'sort': sort,
-      if (cursor.isNotEmpty) 'cursor': cursor,
-    };
-
-    final bodyBytes = utf8.encode(jsonEncode(bodyMap));
-    final sigHeaders = signRequest(uri.toString(), body: bodyBytes);
+    final sigHeaders = signRequest(uri.toString());
 
     try {
       final req = await _client
-          .postUrl(uri)
+          .getUrl(uri)
           .timeout(const Duration(seconds: 10));
       req.headers.set('User-Agent', userAgent);
-      req.headers.set('Content-Type', 'application/json; charset=utf-8');
       for (final e in sigHeaders.entries) {
         req.headers.set(e.key, e.value);
       }
-      req.add(bodyBytes);
 
       final res = await req.close().timeout(const Duration(seconds: 10));
       if (res.statusCode == 200) {
@@ -1622,32 +2109,48 @@ class FanqieMobileGateway {
         final jsonStr = utf8.decode(respBytes, allowMalformed: true);
         if (jsonStr.isNotEmpty) {
           final j = jsonDecode(jsonStr);
-          if (j is Map && j['code'] == 0 && j['data'] is Map) {
+          if (j is Map &&
+              (j['code'] == 0 || j['status_code'] == 0) &&
+              j['data'] is Map) {
             final d = j['data'] as Map;
-            final dataList = d['data_list'] as List<dynamic>? ?? const [];
-            final info =
-                d['common_list_info'] as Map<String, dynamic>? ?? const {};
+            final rawList = d['comment'] as List<dynamic>? ?? const [];
 
             final comments = <CommentItem>[];
-            for (final item in dataList) {
-              final parsed = parseCommentItem(
+            final seen = <String>{};
+            for (final item in rawList) {
+              final parsed = parseUgcCommentItem(
                 item,
                 bookId: cleanBookId,
                 chapterId: '',
                 defaultParaIndex: 0,
               );
-              if (parsed != null) {
+              if (parsed != null && seen.add(parsed.id)) {
                 comments.add(parsed);
               }
             }
 
+            final total =
+                int.tryParse(d['comment_cnt']?.toString() ?? '') ??
+                int.tryParse(d['show_comment_cnt']?.toString() ?? '') ??
+                comments.length;
+            final rawNextOffset = int.tryParse(
+              d['next_offset']?.toString() ?? '',
+            );
+            final nextOffset =
+                rawNextOffset != null && rawNextOffset > parsedOffset
+                ? rawNextOffset
+                : parsedOffset + rawList.length;
+            final moreFlag = d['has_more'];
+            final hasMore = moreFlag == null
+                ? nextOffset > parsedOffset &&
+                      (total > nextOffset || rawNextOffset != null)
+                : _moreFlag(moreFlag);
+
             return CommentPageData(
               comments: comments,
-              cursor: info['cursor']?.toString() ?? '',
-              hasMore: info['has_more'] == true,
-              total:
-                  int.tryParse(info['total']?.toString() ?? '') ??
-                  comments.length,
+              cursor: nextOffset.toString(),
+              hasMore: hasMore,
+              total: total,
             );
           }
         }

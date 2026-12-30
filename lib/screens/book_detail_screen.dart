@@ -1133,6 +1133,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
 
   /// 构建读者书评精选区块
   Widget _buildReviewsSection(Book book) {
+    if (book.bookId.startsWith('local_')) return const SizedBox.shrink();
     final reviews = _bookReviews?.comments ?? const [];
     if (_isLoadingReviews && reviews.isEmpty) {
       return const Padding(
@@ -1146,6 +1147,45 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
               color: AppTheme.primaryColor,
             ),
           ),
+        ),
+      );
+    }
+
+    if (_bookReviews == null) {
+      return Container(
+        margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        decoration: BoxDecoration(
+          color: AppTheme.surfaceOf(context),
+          borderRadius: BorderRadius.circular(12),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.04),
+              blurRadius: 8,
+              offset: const Offset(0, 2),
+            ),
+          ],
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(
+              '读者书评暂未加载',
+              style: TextStyle(
+                fontSize: 13,
+                color: AppTheme.textSecondaryOf(context),
+              ),
+            ),
+            TextButton.icon(
+              onPressed: _loadBookReviews,
+              icon: const Icon(Icons.refresh, size: 14),
+              label: const Text('重试', style: TextStyle(fontSize: 13)),
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+              ),
+            ),
+          ],
         ),
       );
     }
@@ -1208,78 +1248,99 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
           ),
           const SizedBox(height: 10),
           for (final r in previewReviews) ...[
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 6),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      CircleAvatar(
-                        radius: 11,
-                        backgroundColor: AppTheme.inputFillOf(context),
-                        backgroundImage: r.avatar.isNotEmpty
-                            ? CachedNetworkImageProvider(r.avatar)
-                            : null,
-                        onBackgroundImageError:
-                            r.avatar.isNotEmpty ? (_, _) {} : null,
-                        child: r.avatar.isEmpty
-                            ? Text(
-                                r.userName.isNotEmpty ? r.userName[0] : '友',
-                                style: TextStyle(
-                                  fontSize: 9,
-                                  color: AppTheme.textPrimaryOf(context),
-                                ),
-                              )
-                            : null,
-                      ),
-                      const SizedBox(width: 6),
-                      Flexible(
-                        child: Text(
-                          r.userName,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.bold,
-                            color: AppTheme.textPrimaryOf(context),
+            InkWell(
+              onTap: _showAllReviewsModal,
+              borderRadius: BorderRadius.circular(8),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        CircleAvatar(
+                          radius: 11,
+                          backgroundColor: AppTheme.inputFillOf(context),
+                          backgroundImage: r.avatar.isNotEmpty
+                              ? CachedNetworkImageProvider(r.avatar)
+                              : null,
+                          onBackgroundImageError:
+                              r.avatar.isNotEmpty ? (_, _) {} : null,
+                          child: r.avatar.isEmpty
+                              ? Text(
+                                  r.userName.isNotEmpty ? r.userName[0] : '友',
+                                  style: TextStyle(
+                                    fontSize: 9,
+                                    color: AppTheme.textPrimaryOf(context),
+                                  ),
+                                )
+                              : null,
+                        ),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            r.userName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: AppTheme.textPrimaryOf(context),
+                            ),
                           ),
                         ),
-                      ),
-                      const Spacer(),
-                      if (r.diggCount > 0)
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.thumb_up_alt_outlined,
-                              size: 11,
-                              color: AppTheme.textHintOf(context),
+                        if (r.score != null && r.score! > 0) ...[
+                          const SizedBox(width: 6),
+                          Icon(
+                            Icons.star_rounded,
+                            size: 12,
+                            color: Colors.amber.shade700,
+                          ),
+                          const SizedBox(width: 2),
+                          Text(
+                            '${r.score!.clamp(1, 10)}分',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: Colors.amber.shade800,
+                              fontWeight: FontWeight.w600,
                             ),
-                            const SizedBox(width: 3),
-                            Text(
-                              '${r.diggCount}',
-                              style: TextStyle(
-                                fontSize: 11,
+                          ),
+                        ],
+                        const Spacer(),
+                        if (r.diggCount > 0)
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.thumb_up_alt_outlined,
+                                size: 11,
                                 color: AppTheme.textHintOf(context),
                               ),
-                            ),
-                          ],
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    r.text,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: AppTheme.textSecondaryOf(context),
-                      height: 1.4,
+                              const SizedBox(width: 3),
+                              Text(
+                                '${r.diggCount}',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: AppTheme.textHintOf(context),
+                                ),
+                              ),
+                            ],
+                          ),
+                      ],
                     ),
-                  ),
-                ],
+                    const SizedBox(height: 4),
+                    Text(
+                      r.text,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: AppTheme.textSecondaryOf(context),
+                        height: 1.4,
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
             if (r != previewReviews.last)

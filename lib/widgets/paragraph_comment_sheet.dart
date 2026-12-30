@@ -198,17 +198,17 @@ class _ParagraphCommentSheetState extends State<ParagraphCommentSheet> {
           _isLoading = false;
           if (result != null) {
             final seen = <String>{};
-            _comments = widget.isChapterComment
-                ? result.comments
-                      .where((comment) => seen.add(comment.identityKey))
-                      .toList()
-                : List.of(result.comments);
+            _comments = result.comments
+                .where((comment) => seen.add(comment.identityKey))
+                .toList();
             _cursor = result.cursor;
             _hasMore = result.hasMore;
             _totalCount = result.total;
             _sourceWarning = result.warning;
           } else {
-            _errorMessage = widget.isChapterComment ? '本章暂无评论' : '暂无评论内容或网络不可用';
+            _errorMessage = widget.isBookReview
+                ? '暂无书评内容或网络不可用'
+                : (widget.isChapterComment ? '本章暂无评论' : '暂无评论内容或网络不可用');
           }
         });
         if (result != null) _fillChapterCommentViewport();
@@ -265,26 +265,21 @@ class _ParagraphCommentSheetState extends State<ParagraphCommentSheet> {
       if (page != null) {
         setState(() {
           _isLoadingMore = false;
-          if (widget.isChapterComment) {
-            final previousLength = _comments.length;
-            final seen = _comments
-                .map((comment) => comment.identityKey)
-                .toSet();
-            _comments.addAll(
-              page.comments.where((comment) => seen.add(comment.identityKey)),
-            );
-            _emptyChapterPages = _comments.length == previousLength
-                ? _emptyChapterPages + 1
-                : 0;
-          } else {
-            _comments.addAll(page.comments);
-          }
+          final previousLength = _comments.length;
+          final seen = _comments
+              .map((comment) => comment.identityKey)
+              .toSet();
+          _comments.addAll(
+            page.comments.where((comment) => seen.add(comment.identityKey)),
+          );
+          _emptyChapterPages = _comments.length == previousLength
+              ? _emptyChapterPages + 1
+              : 0;
           _cursor = page.cursor;
           _hasMore = page.hasMore;
           if (page.total > 0) _totalCount = page.total;
           if (page.warning != null) _sourceWarning = page.warning;
-          if (widget.isChapterComment &&
-              _hasMore &&
+          if (_hasMore &&
               (page.cursor.isEmpty ||
                   page.cursor == requestedCursor ||
                   (int.tryParse(page.cursor) != null &&
@@ -787,7 +782,9 @@ class _ParagraphCommentSheetState extends State<ParagraphCommentSheet> {
                 ),
                 const SizedBox(height: 12),
                 Text(
-                  widget.isChapterComment ? '正在加载本章评论...' : '正在加载段评...',
+                  widget.isBookReview
+                      ? '正在加载读者书评...'
+                      : (widget.isChapterComment ? '正在加载本章评论...' : '正在加载段评...'),
                   style: TextStyle(fontSize: 13, color: widget.secondaryColor),
                 ),
               ],
@@ -858,7 +855,9 @@ class _ParagraphCommentSheetState extends State<ParagraphCommentSheet> {
                 ),
                 const SizedBox(height: 10),
                 Text(
-                  widget.isChapterComment ? '本章暂无评论' : '该段落暂无段评',
+                  widget.isBookReview
+                      ? '暂无读者书评'
+                      : (widget.isChapterComment ? '本章暂无评论' : '该段落暂无段评'),
                   style: TextStyle(fontSize: 14, color: widget.secondaryColor),
                 ),
               ],
@@ -915,7 +914,13 @@ class _ParagraphCommentSheetState extends State<ParagraphCommentSheet> {
             bookId: comment.bookId,
             cursor: cursor,
           )
-        : _apiService.getCommentReplies(comment.id, cursor: cursor);
+        : (widget.isBookReview
+              ? _apiService.getBookReviewReplies(
+                  comment.id,
+                  bookId: widget.bookId,
+                  cursor: cursor,
+                )
+              : _apiService.getCommentReplies(comment.id, cursor: cursor));
 
     return Container(
       padding: const EdgeInsets.all(12),
@@ -936,6 +941,8 @@ class _ParagraphCommentSheetState extends State<ParagraphCommentSheet> {
                 backgroundImage: comment.avatar.isNotEmpty
                     ? NetworkImage(comment.avatar)
                     : null,
+                onBackgroundImageError:
+                    comment.avatar.isNotEmpty ? (_, _) {} : null,
                 child: comment.avatar.isEmpty
                     ? Text(
                         comment.userName.isNotEmpty ? comment.userName[0] : '友',
@@ -980,12 +987,22 @@ class _ParagraphCommentSheetState extends State<ParagraphCommentSheet> {
                       ],
                     ),
                     const SizedBox(height: 2),
-                    Text(
-                      _formatTime(comment.createTime),
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: widget.secondaryColor.withValues(alpha: 0.8),
-                      ),
+                    Row(
+                      children: [
+                        Text(
+                          _formatTime(comment.createTime),
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: widget.secondaryColor.withValues(alpha: 0.8),
+                          ),
+                        ),
+                        if (widget.isBookReview &&
+                            comment.score != null &&
+                            comment.score! > 0) ...[
+                          const SizedBox(width: 8),
+                          _buildReviewScore(comment.score!),
+                        ],
+                      ],
                     ),
                   ],
                 ),
@@ -1141,6 +1158,8 @@ class _ParagraphCommentSheetState extends State<ParagraphCommentSheet> {
               backgroundImage: reply.avatar.isNotEmpty
                   ? NetworkImage(reply.avatar)
                   : null,
+              onBackgroundImageError:
+                  reply.avatar.isNotEmpty ? (_, _) {} : null,
               child: reply.avatar.isEmpty
                   ? Text(
                       reply.userName.isNotEmpty ? reply.userName[0] : '友',
@@ -1250,6 +1269,36 @@ class _ParagraphCommentSheetState extends State<ParagraphCommentSheet> {
           ),
         if (postId != null && _repliesMap.containsKey(key))
           _buildRepliesPanel(key, loadNested),
+      ],
+    );
+  }
+
+  /// 渲染书评星级评分（番茄官方 10 分制对应 5 星）
+  Widget _buildReviewScore(int score) {
+    final fullStars = (score / 2).floor().clamp(0, 5);
+    final hasHalf = score % 2 == 1 && fullStars < 5;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var i = 0; i < 5; i++)
+          Icon(
+            i < fullStars
+                ? Icons.star_rounded
+                : (i == fullStars && hasHalf
+                      ? Icons.star_half_rounded
+                      : Icons.star_outline_rounded),
+            size: 12,
+            color: Colors.amber.shade700,
+          ),
+        const SizedBox(width: 3),
+        Text(
+          '${score.clamp(1, 10)}分',
+          style: TextStyle(
+            fontSize: 10,
+            color: Colors.amber.shade800,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
       ],
     );
   }
